@@ -24,24 +24,65 @@ export interface FaceTrackingState {
   rightCheek: THREE.Vector3;
   scale: number;
   quaternion: THREE.Quaternion;
+  browFurrow: number;
+  mouthOpen: number;
   overdrive: boolean;
   rawLandmarks: Array<{ x: number; y: number; z?: number }> | null;
 }
 
+export type HandGesture = 'open_palm' | 'closed_fist' | 'claw' | 'pinch' | 'none';
+
 export interface HandTrackingState {
   active: boolean;
-  gesture: 'open_palm' | 'closed_fist' | 'pinch' | 'none';
+  gesture: HandGesture;
   position: THREE.Vector3;
   quaternion: THREE.Quaternion;
+  scale: number;
   fingerPoints: THREE.Vector3[];
   pinchPosition: THREE.Vector3;
   palmRoll: number;
+  curlAmount: number;
 }
 
 export interface SegmentationFrame {
   data: Float32Array;
   width: number;
   height: number;
+}
+
+const CAM_Z = 5.2;
+
+export function mapCoverPointInto(
+  out: THREE.Vector3,
+  normX: number,
+  normY: number,
+  normZ: number,
+  videoAspect: number,
+  viewAspect: number,
+  spanX: number,
+  spanY: number,
+  zOffset = 0,
+  depthScale = 0.85
+): THREE.Vector3 {
+  const mirrorX = 1 - normX;
+  const worldZ = zOffset - normZ * depthScale;
+  // Perspective-correct XY scale so landmarks at worldZ project onto the exact 2D video pixel
+  const perspFactor = Math.max(0.25, (CAM_Z - worldZ) / CAM_Z);
+
+  let worldX: number;
+  let worldY: number;
+
+  if (viewAspect > videoAspect) {
+    const scaleY = viewAspect / videoAspect;
+    worldX = (mirrorX - 0.5) * spanX * perspFactor;
+    worldY = (0.5 - normY) * spanY * scaleY * perspFactor;
+  } else {
+    const scaleX = videoAspect / viewAspect;
+    worldX = (mirrorX - 0.5) * spanX * scaleX * perspFactor;
+    worldY = (0.5 - normY) * spanY * perspFactor;
+  }
+
+  return out.set(worldX, worldY, worldZ);
 }
 
 export function mapCoverPoint(
@@ -54,21 +95,17 @@ export function mapCoverPoint(
   spanY: number,
   zOffset = 0
 ): THREE.Vector3 {
-  const mirrorX = 1 - normX;
-  let worldX: number;
-  let worldY: number;
-
-  if (viewAspect > videoAspect) {
-    const scaleY = viewAspect / videoAspect;
-    worldX = (mirrorX - 0.5) * spanX;
-    worldY = (0.5 - normY) * spanY * scaleY;
-  } else {
-    const scaleX = videoAspect / viewAspect;
-    worldX = (mirrorX - 0.5) * spanX * scaleX;
-    worldY = (0.5 - normY) * spanY;
-  }
-
-  return new THREE.Vector3(worldX, worldY, zOffset - normZ * 0.8);
+  return mapCoverPointInto(
+    new THREE.Vector3(),
+    normX,
+    normY,
+    normZ,
+    videoAspect,
+    viewAspect,
+    spanX,
+    spanY,
+    zOffset
+  );
 }
 
 export class VisionTracker {
@@ -148,6 +185,8 @@ export class VisionTracker {
       rightCheek: new THREE.Vector3(0.72, -0.05, 0),
       scale: 1,
       quaternion: new THREE.Quaternion(),
+      browFurrow: 0,
+      mouthOpen: 0,
       overdrive: false,
       rawLandmarks: null,
     };
@@ -156,9 +195,11 @@ export class VisionTracker {
       gesture: 'none',
       position: new THREE.Vector3(),
       quaternion: new THREE.Quaternion(),
+      scale: 1,
       fingerPoints: [],
       pinchPosition: new THREE.Vector3(),
       palmRoll: 0,
+      curlAmount: 0,
     });
 
     if (!this.ready || video.readyState < 2) {
@@ -229,11 +270,18 @@ export class VisionTracker {
         const cats = faceResult.faceBlendshapes[0].categories;
         let jawOpen = 0;
         let browDownLeft = 0;
+        let browDownRight = 0;
         for (let i = 0; i < cats.length; i += 1) {
-          if (cats[i].categoryName === 'jawOpen') jawOpen = cats[i].score;
-          else if (cats[i].categoryName === 'browDownLeft') browDownLeft = cats[i].score;
+          const name = cats[i].categoryName;
+          if (name === 'jawOpen') jawOpen = cats[i].score;
+          else if (name === 'browDownLeft') browDownLeft = cats[i].score;
+          else if (name === 'browDownRight') browDownRight = cats[i].score;
         }
-        face.overdrive = jawOpen > 0.35 || browDownLeft > 0.45;
+        const rawBrow = Math.max(browDownLeft, browDownRight);
+        face.browFurrow = THREE.MathUtils.clamp((rawBrow - 0.14) / 0.52, 0, 1);
+        face.mouthOpen = THREE.MathUtils.clamp((jawOpen - 0.12) / 0.5, 0, 1);
+        // Sovereign Overdrive activates when brow furrow and mouth opening combine
+        face.overdrive = rawBrow > 0.38 && jawOpen > 0.28;
       }
     }
 
@@ -252,11 +300,33 @@ export class VisionTracker {
         const middleMcp = lms[9];
         const pinkyMcp = lms[17];
 
-        const palmX = (wrist.x + middleMcp.x) * 0.5;
-        const palmY = (wrist.y + middleMcp.y) * 0.5;
+        // True anatomical palm center (between wrist and MCP knuckles)
+        const palmX = wrist.x * 0.24 + middleMcp.x * 0.36 + indexMcp.x * 0.2 + pinkyMcp.x * 0.2;
+        const palmY = wrist.y * 0.24 + middleMcp.y * 0.36 + indexMcp.y * 0.2 + pinkyMcp.y * 0.2;
+        const palmZ = ((wrist.z || 0) + (middleMcp.z || 0)) * 0.5;
         const palmPos = mapCoverPoint(
           palmX,
           palmY,
+          palmZ,
+          videoAspect,
+          viewAspect,
+          spanX,
+          spanY,
+          0.45
+        );
+        const wristWorld = mapCoverPoint(
+          wrist.x,
+          wrist.y,
+          wrist.z || 0,
+          videoAspect,
+          viewAspect,
+          spanX,
+          spanY,
+          0.45
+        );
+        const middleWorld = mapCoverPoint(
+          middleMcp.x,
+          middleMcp.y,
           middleMcp.z || 0,
           videoAspect,
           viewAspect,
@@ -264,31 +334,55 @@ export class VisionTracker {
           spanY,
           0.45
         );
+        const palmWorldSpan = wristWorld.distanceTo(middleWorld);
+        const handScale = THREE.MathUtils.clamp(palmWorldSpan * 2.15, 0.45, 1.85);
 
         const palmSize = Math.hypot(middleMcp.x - wrist.x, middleMcp.y - wrist.y) || 0.1;
         const pinchDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
         const isPinch = pinchDist < palmSize * 0.38;
 
         const tipIndices = [4, 8, 12, 16, 20];
+        const pipIndices = [3, 6, 10, 14, 18];
         const fingerPoints: THREE.Vector3[] = [];
         let extendedCount = 0;
+        let clawArchCount = 0;
+        let tipRatioSum = 0;
 
         for (let t = 0; t < tipIndices.length; t += 1) {
           const tip = lms[tipIndices[t]];
           if (t > 0) {
-            const dist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
-            if (dist > palmSize * 1.48) extendedCount += 1;
+            const pip = lms[pipIndices[t]];
+            const tipDist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+            const pipDist = Math.hypot(pip.x - wrist.x, pip.y - wrist.y);
+            const ratio = tipDist / palmSize;
+            tipRatioSum += ratio;
+
+            if (tipDist > palmSize * 1.54 && tipDist > pipDist * 1.08) {
+              extendedCount += 1;
+            } else if (
+              pipDist > palmSize * 1.12 &&
+              tipDist > palmSize * 1.0 &&
+              tipDist <= pipDist * 1.12
+            ) {
+              // Hooked/arched finger characteristic of a clawed energy stance
+              clawArchCount += 1;
+            }
           }
           fingerPoints.push(
             mapCoverPoint(tip.x, tip.y, tip.z || 0, videoAspect, viewAspect, spanX, spanY, 0.48)
           );
         }
 
-        let gesture: 'open_palm' | 'closed_fist' | 'pinch' = 'closed_fist';
+        const avgTipRatio = tipRatioSum / 4;
+        const curlAmount = THREE.MathUtils.clamp((1.72 - avgTipRatio) / 0.82, 0, 1);
+
+        let gesture: HandGesture = 'closed_fist';
         if (isPinch && extendedCount >= 1) {
           gesture = 'pinch';
         } else if (extendedCount >= 3) {
           gesture = 'open_palm';
+        } else if (clawArchCount >= 2 || (extendedCount >= 1 && extendedCount <= 2 && avgTipRatio > 1.15)) {
+          gesture = 'claw';
         }
 
         const pinchPos = mapCoverPoint(
@@ -302,19 +396,21 @@ export class VisionTracker {
           0.48
         );
 
-        const pWrist = new THREE.Vector3(1 - wrist.x, -wrist.y, -wrist.z);
-        const pIndex = new THREE.Vector3(1 - indexMcp.x, -indexMcp.y, -indexMcp.z);
-        const pPinky = new THREE.Vector3(1 - pinkyMcp.x, -pinkyMcp.y, -pinkyMcp.z);
+        // Aspect-accurate right-handed 3D palm basis (anchored to palm plane & wrist direction)
+        const pWrist = new THREE.Vector3((1 - wrist.x) * videoAspect, -wrist.y, -(wrist.z || 0) * videoAspect);
+        const pIndex = new THREE.Vector3((1 - indexMcp.x) * videoAspect, -indexMcp.y, -(indexMcp.z || 0) * videoAspect);
+        const pMiddle = new THREE.Vector3((1 - middleMcp.x) * videoAspect, -middleMcp.y, -(middleMcp.z || 0) * videoAspect);
+        const pPinky = new THREE.Vector3((1 - pinkyMcp.x) * videoAspect, -pinkyMcp.y, -(pinkyMcp.z || 0) * videoAspect);
 
-        const v1 = new THREE.Vector3().subVectors(pIndex, pWrist).normalize();
-        const v2 = new THREE.Vector3().subVectors(pPinky, pWrist).normalize();
-        const normal = new THREE.Vector3().crossVectors(v1, v2).normalize();
+        const upAxis = new THREE.Vector3().subVectors(pMiddle, pWrist).normalize();
+        const acrossAxis = new THREE.Vector3().subVectors(pIndex, pPinky).normalize();
+        const normal = new THREE.Vector3().crossVectors(acrossAxis, upAxis).normalize();
         if (normal.z < 0) normal.negate();
 
-        const quat = new THREE.Quaternion().setFromUnitVectors(
-          new THREE.Vector3(0, 0, 1),
-          normal
-        );
+        const rightAxis = new THREE.Vector3().crossVectors(upAxis, normal).normalize();
+        const orthoUp = new THREE.Vector3().crossVectors(normal, rightAxis).normalize();
+        const rotMat = new THREE.Matrix4().makeBasis(rightAxis, orthoUp, normal);
+        const quat = new THREE.Quaternion().setFromRotationMatrix(rotMat);
         const palmRoll = Math.atan2(indexMcp.y - pinkyMcp.y, indexMcp.x - pinkyMcp.x);
 
         hands[h] = {
@@ -322,9 +418,11 @@ export class VisionTracker {
           gesture,
           position: palmPos,
           quaternion: quat,
+          scale: handScale,
           fingerPoints,
           pinchPosition: pinchPos,
           palmRoll,
+          curlAmount,
         };
       }
     }

@@ -3,9 +3,9 @@
 export interface CompositeRenderInput {
   glCanvas: HTMLCanvasElement;
   videoEl: HTMLVideoElement | null;
-  bgImage: HTMLImageElement | null;
   useVideoBackdrop: boolean;
-  useCustomBackdrop: boolean;
+  bgImage?: HTMLImageElement | null;
+  useCustomBackdrop?: boolean;
   watermarkText?: string;
 }
 
@@ -53,21 +53,21 @@ export function drawCompositeFrame(
     ctx.restore();
   } else if (useVideoBackdrop && videoEl && videoEl.readyState >= 2) {
     ctx.save();
-    ctx.filter = 'contrast(1.18) brightness(0.72) saturate(0.85)';
+    ctx.filter = 'contrast(1.1) brightness(0.86) saturate(0.92)';
     drawCover(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
     ctx.restore();
 
     const vig = ctx.createRadialGradient(
       outW * 0.5,
       outH * 0.45,
-      outW * 0.18,
+      outW * 0.22,
       outW * 0.5,
       outH * 0.5,
-      outW * 0.75
+      outW * 0.78
     );
     vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(0.65, 'rgba(4,6,9,0.52)');
-    vig.addColorStop(1, 'rgba(2,4,7,0.92)');
+    vig.addColorStop(0.72, 'rgba(4,6,8,0.38)');
+    vig.addColorStop(1, 'rgba(2,3,5,0.82)');
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, outW, outH);
   }

@@ -10,7 +10,7 @@ function createScreenOverlayMaterial(): THREE.ShaderMaterial {
       uTime: { value: 0 },
       uCharge: { value: 0 },
       uPillars: { value: 0 },
-      uVariantSplit: { value: 0 },
+      uFlash: { value: 0 },
       uChromatic: { value: 0 },
       uAspect: { value: 1.6 },
     },
@@ -26,7 +26,7 @@ function createScreenOverlayMaterial(): THREE.ShaderMaterial {
       uniform float uTime;
       uniform float uCharge;
       uniform float uPillars;
-      uniform float uVariantSplit;
+      uniform float uFlash;
       uniform float uChromatic;
       uniform float uAspect;
 
@@ -54,51 +54,45 @@ function createScreenOverlayMaterial(): THREE.ShaderMaterial {
         vec3 color = vec3(0.0);
         float alpha = 0.0;
 
-        // 1. Escalating Incursion Charge Corner Reality Cracks
-        if (uCharge > 0.02) {
-          float reach = mix(0.95, 0.28, uCharge);
-          float cornerProx = smoothstep(reach - 0.12, 1.02, edgeDist);
-          float crackN1 = abs(noise(pAspect * 7.5 + vec2(uTime * 0.15, -uTime * 0.1)) - 0.5);
-          float crackN2 = abs(noise(pAspect * 15.0 - vec2(uTime * 0.2, uTime * 0.25)) - 0.5);
-          float crackLine = smoothstep(0.045, 0.0, crackN1) * 0.85 + smoothstep(0.032, 0.0, crackN2) * 0.6;
-          float crackIntensity = crackLine * cornerProx * uCharge * 1.4;
-          color += vec3(0.08, 0.92, 0.56) * crackIntensity;
-          color += vec3(0.98, 0.82, 0.25) * smoothstep(0.015, 0.0, crackN1) * cornerProx * uCharge * 0.5;
+        // 1. Event-Driven Corner Reality Fractures (ONLY during powerful clashes / peak Overdrive)
+        if (uCharge > 0.03) {
+          float reach = mix(0.98, 0.56, uCharge);
+          float cornerProx = smoothstep(reach - 0.12, 1.04, edgeDist);
+          vec2 rp1 = vec2(pAspect.x * 0.86 - pAspect.y * 0.5, pAspect.x * 0.5 + pAspect.y * 0.86);
+          vec2 rp2 = vec2(pAspect.x * 0.7 - pAspect.y * 0.7, pAspect.x * 0.7 + pAspect.y * 0.7);
+          float r1 = 1.0 - abs(noise(rp1 * 6.5 + vec2(uTime * 0.12, -uTime * 0.08)) * 2.0 - 1.0);
+          float r2 = 1.0 - abs(noise(rp2 * 13.0 - vec2(uTime * 0.18, uTime * 0.15)) * 2.0 - 1.0);
+          float crackLine = pow(r1, 11.0) * 0.95 + pow(r2, 13.0) * 0.65;
+          float crackIntensity = crackLine * cornerProx * uCharge * 1.15;
+          color += vec3(0.06, 0.88, 0.52) * crackIntensity;
+          color += vec3(0.96, 0.8, 0.28) * pow(r1, 20.0) * cornerProx * uCharge * 0.65;
           alpha += crackIntensity;
         }
 
-        // 2. Castle Doomstadt Volumetric Emerald Energy Pillars on Screen Edges
-        if (uPillars > 0.02) {
-          float leftPillar = exp(-abs(uv.x - 0.07) * 26.0);
-          float rightPillar = exp(-abs(uv.x - 0.93) * 26.0);
+        // 2. Subtle Edge Energy Pillars (ONLY during peak shockwave events)
+        if (uPillars > 0.03) {
+          float leftPillar = exp(-abs(uv.x - 0.05) * 34.0);
+          float rightPillar = exp(-abs(uv.x - 0.95) * 34.0);
           float sway = noise(vec2(uv.y * 4.0 - uTime * 1.6, uv.x * 12.0));
-          float pillarMask = (leftPillar + rightPillar) * (0.55 + sway * 0.65) * smoothstep(0.0, 0.18, uv.y) * uPillars;
-          color += vec3(0.06, 0.85, 0.52) * pillarMask * 1.15;
-          alpha += pillarMask * 0.85;
+          float pillarMask = (leftPillar + rightPillar) * (0.4 + sway * 0.5) * smoothstep(0.0, 0.22, uv.y) * uPillars;
+          color += vec3(0.05, 0.8, 0.48) * pillarMask * 0.72;
+          alpha += pillarMask * 0.55;
         }
 
-        // 3. Tony Stark <-> Doctor Doom Variant Split-Reality Vertical Seam
-        if (uVariantSplit > 0.02) {
-          float wave = (noise(vec2(uv.y * 12.0, uTime * 3.5)) - 0.5) * 0.022;
-          float seamDist = abs(uv.x - (0.5 + wave));
-          float seamLine = exp(-seamDist * 95.0) * uVariantSplit;
-          float seamHalo = exp(-seamDist * 18.0) * 0.35 * uVariantSplit;
-          // Left subtle cyan Stark tint vs Right subtle emerald Doom tint along edges
-          float leftEdge = smoothstep(0.45, 0.0, uv.x) * smoothstep(0.4, 1.0, edgeDist) * 0.22 * uVariantSplit;
-          float rightEdge = smoothstep(0.55, 1.0, uv.x) * smoothstep(0.4, 1.0, edgeDist) * 0.22 * uVariantSplit;
-
-          color += vec3(0.22, 0.74, 0.97) * (leftEdge + seamHalo * 0.5);
-          color += vec3(0.06, 0.88, 0.54) * (rightEdge + seamHalo * 0.8);
-          color += vec3(0.98, 0.9, 0.65) * seamLine * 1.6;
-          alpha += seamLine + seamHalo + leftEdge + rightEdge;
+        // 3. Restrained Incursion Shockwave Screen Flash
+        if (uFlash > 0.01) {
+          float radial = exp(-length(centered) * 1.35);
+          vec3 flashCol = mix(vec3(0.08, 0.88, 0.54), vec3(0.96, 0.92, 0.78), radial * 0.6);
+          float flashAmt = uFlash * (0.16 + radial * 0.44);
+          color += flashCol * flashAmt;
+          alpha += flashAmt;
         }
 
-        // 4. Radial Chromatic Aberration Edge Pulse (on Beat Drops / Clashes)
-        if (uChromatic > 0.01) {
-          float ring = smoothstep(0.55, 1.0, edgeDist) * uChromatic;
-          color += vec3(0.95, 0.25, 0.35) * ring * smoothstep(0.0, 0.5, sin(uv.x * 30.0)) * 0.35;
-          color += vec3(0.06, 0.92, 0.6) * ring * 0.55;
-          alpha += ring * 0.45;
+        // 4. Subtle Event Edge Shimmer
+        if (uChromatic > 0.02) {
+          float ring = smoothstep(0.68, 1.0, edgeDist) * uChromatic;
+          color += vec3(0.06, 0.85, 0.54) * ring * 0.35;
+          alpha += ring * 0.28;
         }
 
         gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0));
@@ -124,7 +118,7 @@ export class ScreenVfxOverlay {
     timeSec: number,
     charge: number,
     pillars: number,
-    variantSplit: boolean,
+    flash: number,
     chromaticPulse: number
   ): void {
     const dist = camera.position.z - this.mesh.position.z;
@@ -136,7 +130,7 @@ export class ScreenVfxOverlay {
     this.mat.uniforms.uTime.value = timeSec;
     this.mat.uniforms.uCharge.value = charge;
     this.mat.uniforms.uPillars.value = pillars;
-    this.mat.uniforms.uVariantSplit.value = variantSplit ? 1.0 : 0.0;
+    this.mat.uniforms.uFlash.value = flash;
     this.mat.uniforms.uChromatic.value = chromaticPulse;
     this.mat.uniforms.uAspect.value = camera.aspect;
   }

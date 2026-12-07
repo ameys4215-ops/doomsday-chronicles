@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createGlowSpriteTexture } from './proceduralTextures';
+import { HandGesture } from './visionTracker';
 
 function createMandalaShaderMaterial(isInnerLayer: boolean): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -73,15 +74,61 @@ function createMandalaShaderMaterial(isInnerLayer: boolean): THREE.ShaderMateria
 
         float rays = pow(abs(cos((a - spinTime * 0.4 * uDir) * 6.0)), 16.0) * smoothstep(0.92, 0.22, r) * 0.6;
 
-        float goldMask = ringOuter + ringRim * 0.8 + sq1 + sq2 + runes + rays;
-        float innerMask = ringMid + ringInner + ringCore + clockTicks * 1.25;
+        float goldMask = ringOuter + ringRim * 0.85 + sq1 + sq2 + runes + rays * 0.72;
+        float innerMask = ringMid + ringInner + ringCore + clockTicks * 1.15;
 
-        vec3 color = uPrimary * goldMask * 1.55 + uSecondary * innerMask * 1.25;
-        float coreGlow = exp(-r * 4.5) * 0.28;
-        color += uPrimary * coreGlow;
+        vec3 color = uPrimary * goldMask * 1.15 + uSecondary * innerMask * 0.95;
+        float coreGlow = exp(-r * 5.2) * 0.22;
+        color += mix(uPrimary, vec3(1.0, 0.95, 0.82), 0.35) * coreGlow;
 
-        float alpha = clamp((goldMask + innerMask + coreGlow) * uOpacity, 0.0, 1.0);
-        gl_FragColor = vec4(color * alpha * 1.35, alpha);
+        float alpha = clamp((goldMask + innerMask + coreGlow) * uOpacity, 0.0, 0.95);
+        gl_FragColor = vec4(color * alpha * 1.05, alpha);
+      }
+    `,
+  });
+}
+
+function createClawCoreShaderMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec2 vUv;
+      uniform float uTime;
+      uniform float uOpacity;
+
+      void main() {
+        vec2 p = (vUv - 0.5) * 2.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        float a = atan(p.y, p.x);
+        float vortex = sin(a * 5.0 - r * 14.0 + uTime * 9.0) * 0.5 + 0.5;
+        float core = exp(-r * r * 14.0) * 1.35;
+        float corona = exp(-r * 3.8) * (0.6 + vortex * 0.65);
+        float compressedRing = smoothstep(0.055, 0.0, abs(r - 0.52 + sin(a * 4.0 + uTime * 6.0) * 0.04)) * 0.9;
+        float fade = smoothstep(1.0, 0.35, r);
+
+        vec3 col = vec3(0.06, 0.92, 0.55) * (corona + compressedRing)
+                 + vec3(0.86, 1.0, 0.93) * core
+                 + vec3(0.96, 0.72, 0.2) * compressedRing * 0.35;
+
+        float alpha = clamp((core + corona + compressedRing) * fade * uOpacity, 0.0, 1.0);
+        gl_FragColor = vec4(col * alpha * 1.45, alpha);
       }
     `,
   });
@@ -166,12 +213,14 @@ function createShockwaveMaterial(): THREE.ShaderMaterial {
 
 export interface HandMagicInput {
   active: boolean;
-  gesture: 'open_palm' | 'closed_fist' | 'pinch' | 'none';
+  gesture: HandGesture;
   position: THREE.Vector3;
   quaternion: THREE.Quaternion;
+  scale?: number;
   fingerPoints?: THREE.Vector3[];
   pinchPosition?: THREE.Vector3;
   palmRoll?: number;
+  curlAmount?: number;
 }
 
 interface FloatingRift {
@@ -186,31 +235,55 @@ class HandMagicChannel {
 
   private outerMat: THREE.ShaderMaterial;
   private innerMat: THREE.ShaderMaterial;
+  private baseMat: THREE.ShaderMaterial;
   private outerDisc: THREE.Mesh;
   private innerDisc: THREE.Mesh;
+  private baseDisc: THREE.Mesh;
+  private clawCoreMat: THREE.ShaderMaterial;
+  private clawCoreMesh: THREE.Mesh;
   private orbitPoints: THREE.Points;
   private orbitGeo: THREE.BufferGeometry;
+  private orbitCount = 56;
   private lightningGroup = new THREE.Group();
   private glowBoltMat: THREE.MeshBasicMaterial;
   private coreBoltMat: THREE.MeshBasicMaterial;
   private sparkTex: THREE.DataTexture;
   private shieldBlend = 0;
+  private clawBlend = 0;
+  private smoothScale = 1.0;
   private lastBoltRefresh = 0;
   private wasPinching = false;
   private prevPos = new THREE.Vector3();
   private hasPrevPos = false;
+  private qualityScale = 1.0;
+
+  public setQualityScale(scale: number): void {
+    this.qualityScale = THREE.MathUtils.clamp(scale, 0.4, 1.0);
+    this.orbitGeo.setDrawRange(0, Math.max(18, Math.round(this.orbitCount * this.qualityScale)));
+  }
 
   constructor(parent: THREE.Scene) {
     this.outerMat = createMandalaShaderMaterial(false);
     this.innerMat = createMandalaShaderMaterial(true);
+    this.baseMat = createMandalaShaderMaterial(false);
+    this.clawCoreMat = createClawCoreShaderMaterial();
 
-    const discGeo = new THREE.PlaneGeometry(1.55, 1.55);
+    const discGeo = new THREE.PlaneGeometry(1.38, 1.38);
     this.outerDisc = new THREE.Mesh(discGeo, this.outerMat);
+    this.outerDisc.position.z = 0.02;
     this.innerDisc = new THREE.Mesh(discGeo, this.innerMat);
-    this.innerDisc.position.z = 0.04;
-    this.innerDisc.scale.setScalar(0.74);
+    this.innerDisc.position.z = 0.085;
+    this.innerDisc.scale.setScalar(0.72);
+    // Back depth ring seated closer to palm surface for 3D parallax
+    this.baseDisc = new THREE.Mesh(discGeo, this.baseMat);
+    this.baseDisc.position.z = -0.04;
+    this.baseDisc.scale.setScalar(0.5);
 
-    const count = 56;
+    this.clawCoreMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 0.95), this.clawCoreMat);
+    this.clawCoreMesh.position.z = 0.05;
+    this.clawCoreMesh.visible = false;
+
+    const count = this.orbitCount;
     const pos = new Float32Array(count * 3);
     for (let i = 0; i < count; i += 1) {
       const a = (i / count) * Math.PI * 2;
@@ -251,11 +324,11 @@ class HandMagicChannel {
       toneMapped: false,
     });
 
-    this.group.add(this.outerDisc, this.innerDisc, this.orbitPoints, this.lightningGroup);
+    this.group.add(this.baseDisc, this.outerDisc, this.innerDisc, this.clawCoreMesh, this.orbitPoints, this.lightningGroup);
     parent.add(this.group);
   }
 
-  private rebuildLightningBolts(fingerPoints?: THREE.Vector3[]): void {
+  private rebuildLightningBolts(fingerPoints?: THREE.Vector3[], isClaw = false): void {
     this.lightningGroup.children.forEach((child) => {
       (child as THREE.Mesh).geometry?.dispose();
     });
@@ -266,41 +339,58 @@ class HandMagicChannel {
         const a = fingerPoints[f].clone().sub(this.group.position);
         const b = fingerPoints[f + 1].clone().sub(this.group.position);
         const mid = a.clone().lerp(b, 0.5);
-        mid.x += (Math.random() - 0.5) * 0.14;
-        mid.y += (Math.random() - 0.5) * 0.14;
-        mid.z += (Math.random() - 0.5) * 0.12;
+        const spread = isClaw ? 0.09 : 0.14;
+        mid.x += (Math.random() - 0.5) * spread;
+        mid.y += (Math.random() - 0.5) * spread;
+        mid.z += (Math.random() - 0.5) * 0.11;
         const curve = new THREE.CatmullRomCurve3([a, mid, b]);
-        this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.018, 4, false), this.glowBoltMat));
-        this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.005, 4, false), this.coreBoltMat));
+        this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 8, isClaw ? 0.022 : 0.018, 4, false), this.glowBoltMat));
+        this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.006, 4, false), this.coreBoltMat));
       }
     }
 
-    const boltCount = 5;
+    const boltCount = isClaw ? 6 : 5;
     for (let b = 0; b < boltCount; b += 1) {
       const points: THREE.Vector3[] = [];
       let startLocal = new THREE.Vector3(0, 0, 0);
-      if (fingerPoints && fingerPoints.length > 0) {
-        const fp = fingerPoints[b % fingerPoints.length];
-        startLocal = fp.clone().sub(this.group.position).multiplyScalar(0.75);
-      }
-      points.push(startLocal);
+      if (isClaw && fingerPoints && fingerPoints.length > 0) {
+        // Concentrated claw tendrils arc from palm core straight to curled fingertips
+        const tipLocal = fingerPoints[b % fingerPoints.length].clone().sub(this.group.position);
+        points.push(new THREE.Vector3(0, 0, 0.03));
+        for (let s = 1; s <= 4; s += 1) {
+          const t = s / 4;
+          points.push(
+            new THREE.Vector3(
+              tipLocal.x * t + (Math.random() - 0.5) * 0.08 * (1 - t),
+              tipLocal.y * t + (Math.random() - 0.5) * 0.08 * (1 - t),
+              tipLocal.z * t + 0.04
+            )
+          );
+        }
+      } else {
+        if (fingerPoints && fingerPoints.length > 0) {
+          const fp = fingerPoints[b % fingerPoints.length];
+          startLocal = fp.clone().sub(this.group.position).multiplyScalar(0.75);
+        }
+        points.push(startLocal);
 
-      const baseAngle = (b / boltCount) * Math.PI * 2 + Math.random() * 0.6;
-      const len = 0.42 + Math.random() * 0.42;
-      for (let s = 1; s <= 5; s += 1) {
-        const t = s / 5;
-        points.push(
-          new THREE.Vector3(
-            startLocal.x + Math.cos(baseAngle) * len * t + (Math.random() - 0.5) * 0.2,
-            startLocal.y + Math.sin(baseAngle) * len * t + (Math.random() - 0.5) * 0.2,
-            startLocal.z + (Math.random() - 0.5) * 0.18
-          )
-        );
+        const baseAngle = (b / boltCount) * Math.PI * 2 + Math.random() * 0.6;
+        const len = 0.42 + Math.random() * 0.42;
+        for (let s = 1; s <= 5; s += 1) {
+          const t = s / 5;
+          points.push(
+            new THREE.Vector3(
+              startLocal.x + Math.cos(baseAngle) * len * t + (Math.random() - 0.5) * 0.2,
+              startLocal.y + Math.sin(baseAngle) * len * t + (Math.random() - 0.5) * 0.2,
+              startLocal.z + (Math.random() - 0.5) * 0.18
+            )
+          );
+        }
       }
 
       const curve = new THREE.CatmullRomCurve3(points);
-      this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.022, 5, false), this.glowBoltMat));
-      this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.006, 5, false), this.coreBoltMat));
+      this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 10, isClaw ? 0.026 : 0.022, 5, false), this.glowBoltMat));
+      this.lightningGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 10, 0.007, 5, false), this.coreBoltMat));
     }
   }
 
@@ -308,16 +398,17 @@ class HandMagicChannel {
     input: HandMagicInput,
     timeSec: number,
     dt: number,
-    variantSplit: boolean,
-    emitTrail: (pos: THREE.Vector3, isStarkSide: boolean) => void
+    emitTrail: (pos: THREE.Vector3) => void
   ): {
     lightningActive: boolean;
+    clawActive: boolean;
     shieldActive: boolean;
     newPinch: THREE.Vector3 | null;
     palmTwist: number;
   } {
     const showShield = input.active && input.gesture === 'open_palm';
-    const showLightning = input.active && input.gesture === 'closed_fist';
+    const isClaw = input.active && input.gesture === 'claw';
+    const showLightning = input.active && (input.gesture === 'closed_fist' || isClaw);
     const isPinching = input.active && input.gesture === 'pinch';
 
     let newPinch: THREE.Vector3 | null = null;
@@ -326,17 +417,18 @@ class HandMagicChannel {
     }
     this.wasPinching = isPinching;
 
-    this.group.position.lerp(input.position, Math.min(1, dt * 16));
-    this.group.quaternion.slerp(input.quaternion, Math.min(1, dt * 14));
-
-    const isStarkSide = variantSplit && this.group.position.x < 0;
+    this.group.position.lerp(input.position, Math.min(1, dt * 20));
+    this.group.quaternion.slerp(input.quaternion, Math.min(1, dt * 16));
+    const targetScale = input.active && input.scale ? input.scale : 1.0;
+    this.smoothScale += (targetScale - this.smoothScale) * Math.min(1, dt * 12);
+    this.group.scale.setScalar(this.smoothScale);
 
     // Hand velocity ghost trails
     if (input.active) {
       if (this.hasPrevPos) {
         const speed = this.group.position.distanceTo(this.prevPos) / Math.max(0.001, dt);
         if (speed > 2.2) {
-          emitTrail(this.group.position, isStarkSide);
+          emitTrail(this.group.position);
         }
       }
       this.prevPos.copy(this.group.position);
@@ -345,47 +437,69 @@ class HandMagicChannel {
       this.hasPrevPos = false;
     }
 
-    // Variant Split color palette: Left = Cyan/Gold Stark Repulsor, Right = Emerald/Amber Doom
-    this.glowBoltMat.color.set(isStarkSide ? '#38BDF8' : '#10B981');
-    this.outerMat.uniforms.uPrimary.value.set(isStarkSide ? '#38BDF8' : '#F59E0B');
-    this.outerMat.uniforms.uSecondary.value.set(isStarkSide ? '#FBBF24' : '#D97706');
-    this.innerMat.uniforms.uPrimary.value.set(isStarkSide ? '#BAE6FD' : '#FDE68A');
-    this.innerMat.uniforms.uSecondary.value.set(isStarkSide ? '#38BDF8' : '#34D399');
+    // Unified Emerald + Metallic Gold Palette
+    this.glowBoltMat.color.set('#10B981');
+    this.outerMat.uniforms.uPrimary.value.set('#F59E0B');
+    this.outerMat.uniforms.uSecondary.value.set('#D97706');
+    this.innerMat.uniforms.uPrimary.value.set('#FDE68A');
+    this.innerMat.uniforms.uSecondary.value.set('#34D399');
 
     const targetShield = showShield ? 1 : 0;
     this.shieldBlend += (targetShield - this.shieldBlend) * Math.min(1, dt * 10);
+
+    const targetClaw = isClaw ? 1 : 0;
+    this.clawBlend += (targetClaw - this.clawBlend) * Math.min(1, dt * 12);
+    this.clawCoreMat.uniforms.uTime.value = timeSec;
+    this.clawCoreMat.uniforms.uOpacity.value = this.clawBlend;
+    this.clawCoreMesh.visible = this.clawBlend > 0.02;
+    this.clawCoreMesh.scale.setScalar(0.85 + Math.sin(timeSec * 14) * 0.07);
 
     const palmTwist = showShield ? input.palmRoll || 0 : 0;
     this.outerMat.uniforms.uTime.value = timeSec;
     this.outerMat.uniforms.uOpacity.value = this.shieldBlend;
     this.outerMat.uniforms.uTimeTwist.value = palmTwist;
     this.innerMat.uniforms.uTime.value = timeSec;
-    this.innerMat.uniforms.uOpacity.value = this.shieldBlend * 0.92;
+    this.innerMat.uniforms.uOpacity.value = this.shieldBlend * 0.88;
     this.innerMat.uniforms.uTimeTwist.value = palmTwist;
+    this.baseMat.uniforms.uTime.value = timeSec * 0.6;
+    this.baseMat.uniforms.uOpacity.value = this.shieldBlend * 0.55;
+    this.baseMat.uniforms.uTimeTwist.value = palmTwist;
+    this.baseMat.uniforms.uPrimary.value.set('#D97706');
+    this.baseMat.uniforms.uSecondary.value.set('#059669');
     this.outerDisc.visible = this.shieldBlend > 0.02;
     this.innerDisc.visible = this.shieldBlend > 0.02;
+    this.baseDisc.visible = this.shieldBlend > 0.02;
+    this.outerDisc.rotation.z = timeSec * 0.32 + palmTwist * 0.5;
+    this.innerDisc.rotation.z = -timeSec * 0.52 - palmTwist * 0.8;
+    this.baseDisc.rotation.z = timeSec * 0.18;
 
-    this.orbitPoints.visible = this.shieldBlend > 0.02;
-    (this.orbitPoints.material as THREE.PointsMaterial).opacity = this.shieldBlend * 0.92;
-    this.orbitPoints.rotation.z = timeSec * (1.5 + palmTwist * 2.0);
+    const sparkVis = Math.max(this.shieldBlend, this.clawBlend * 0.75);
+    this.orbitPoints.visible = sparkVis > 0.02;
+    (this.orbitPoints.material as THREE.PointsMaterial).opacity = sparkVis * 0.92;
+    (this.orbitPoints.material as THREE.PointsMaterial).color.setHex(isClaw ? 0x34d399 : 0xfbbf24);
+    this.orbitPoints.rotation.z = timeSec * ((isClaw ? 3.2 : 1.5) + palmTwist * 2.0);
 
+    const refreshInterval = this.qualityScale < 0.75 ? 0.075 : 0.048;
     if (showLightning) {
       this.lightningGroup.visible = true;
-      if (timeSec - this.lastBoltRefresh > 0.05) {
+      if (timeSec - this.lastBoltRefresh > refreshInterval) {
         this.lastBoltRefresh = timeSec;
-        this.rebuildLightningBolts(input.fingerPoints);
+        this.rebuildLightningBolts(input.fingerPoints, isClaw);
       }
     } else {
       this.lightningGroup.visible = false;
     }
 
-    return { lightningActive: showLightning, shieldActive: showShield, newPinch, palmTwist };
+    return { lightningActive: showLightning, clawActive: isClaw, shieldActive: showShield, newPinch, palmTwist };
   }
 
   public dispose(): void {
     this.outerDisc.geometry.dispose();
     this.outerMat.dispose();
     this.innerMat.dispose();
+    this.baseMat.dispose();
+    this.clawCoreMesh.geometry.dispose();
+    this.clawCoreMat.dispose();
     this.orbitGeo.dispose();
     (this.orbitPoints.material as THREE.Material).dispose();
     this.sparkTex.dispose();
@@ -431,6 +545,13 @@ export class EldritchMagicSystem {
   private emberPoints: THREE.Points;
   private emberTex: THREE.DataTexture;
   private lastClashAt = 0;
+  private qualityScale = 1.0;
+
+  public setQualityScale(scale: number): void {
+    this.qualityScale = THREE.MathUtils.clamp(scale, 0.4, 1.0);
+    this.channels[0].setQualityScale(this.qualityScale);
+    this.channels[1].setQualityScale(this.qualityScale);
+  }
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -517,14 +638,14 @@ export class EldritchMagicSystem {
     scene.add(this.emberPoints);
   }
 
-  private emitTrailPoint = (pos: THREE.Vector3, isStarkSide: boolean): void => {
+  private emitTrailPoint = (pos: THREE.Vector3): void => {
     const idx = this.trailCursor * 3;
     this.trailPos[idx] = pos.x + (Math.random() - 0.5) * 0.08;
     this.trailPos[idx + 1] = pos.y + (Math.random() - 0.5) * 0.08;
     this.trailPos[idx + 2] = pos.z;
-    this.trailCol[idx] = isStarkSide ? 0.22 : 0.06;
-    this.trailCol[idx + 1] = isStarkSide ? 0.78 : 0.85;
-    this.trailCol[idx + 2] = isStarkSide ? 0.98 : 0.52;
+    this.trailCol[idx] = 0.06;
+    this.trailCol[idx + 1] = 0.85;
+    this.trailCol[idx + 2] = 0.52;
     this.trailAge[this.trailCursor] = 0;
     this.trailCursor = (this.trailCursor + 1) % this.trailCount;
   };
@@ -604,11 +725,12 @@ export class EldritchMagicSystem {
     hands: [HandMagicInput, HandMagicInput],
     timeSec: number,
     dt: number,
-    variantSplit = false,
     beatBoost = 0
   ): {
     lightningActive: boolean;
+    clawActive: boolean;
     shieldActive: boolean;
+    twoHandsActive: boolean;
     clashTriggered: boolean;
     riftSpawned: boolean;
     palmsDownActive: boolean;
@@ -618,12 +740,15 @@ export class EldritchMagicSystem {
     dominantPan: number;
     leftFaceRim: number;
     rightFaceRim: number;
+    activeGestureLabel: string;
   } {
-    const r0 = this.channels[0].update(hands[0], timeSec, dt, variantSplit, this.emitTrailPoint);
-    const r1 = this.channels[1].update(hands[1], timeSec, dt, variantSplit, this.emitTrailPoint);
+    const r0 = this.channels[0].update(hands[0], timeSec, dt, this.emitTrailPoint);
+    const r1 = this.channels[1].update(hands[1], timeSec, dt, this.emitTrailPoint);
 
     const lightningActive = r0.lightningActive || r1.lightningActive;
+    const clawActive = r0.clawActive || r1.clawActive;
     const shieldActive = r0.shieldActive || r1.shieldActive;
+    const twoHandsActive = hands[0].active && hands[1].active;
 
     // Wrist-twist time manipulation scale (-1.6 reverse .. +2.2 forward)
     const activeTwist = Math.abs(r0.palmTwist) > Math.abs(r1.palmTwist) ? r0.palmTwist : r1.palmTwist;
@@ -678,7 +803,8 @@ export class EldritchMagicSystem {
       }
     }
 
-    if (r0.lightningActive && r1.lightningActive) {
+    // Two Hands: Plasma arc connects both palms whenever both hands are raised
+    if (hands[0].active && hands[1].active) {
       this.updatePlasmaArc(this.channels[0].group.position, this.channels[1].group.position, timeSec);
     } else if (this.arcGroup.children.length > 0) {
       this.arcGroup.children.forEach((c) => (c as THREE.Mesh).geometry?.dispose());
@@ -748,7 +874,14 @@ export class EldritchMagicSystem {
     [0, 1].forEach((idx) => {
       const h = hands[idx];
       if (!h.active) return;
-      const strength = h.gesture === 'closed_fist' ? 1.0 : h.gesture === 'open_palm' ? 0.45 : 0.65;
+      const strength =
+        h.gesture === 'claw'
+          ? 1.15
+          : h.gesture === 'closed_fist'
+          ? 1.0
+          : h.gesture === 'open_palm'
+          ? 0.52
+          : 0.65;
       const px = this.channels[idx].group.position.x;
       if (px < 0) leftFaceRim = Math.max(leftFaceRim, strength);
       else rightFaceRim = Math.max(rightFaceRim, strength);
@@ -758,10 +891,23 @@ export class EldritchMagicSystem {
     });
 
     const dominantPan = Math.max(-0.9, Math.min(0.9, dominantHandPos.x / 2.2));
+    const activeGestureLabel = twoHandsActive
+      ? 'DUAL PLASMA'
+      : clawActive
+      ? 'CLAW SURGE'
+      : lightningActive
+      ? 'LIGHTNING'
+      : shieldActive
+      ? 'MANDALA'
+      : hands[0].active || hands[1].active
+      ? 'TRACKING'
+      : 'STANDBY';
 
     return {
       lightningActive,
+      clawActive,
       shieldActive,
+      twoHandsActive,
       clashTriggered,
       riftSpawned,
       palmsDownActive,
@@ -771,6 +917,7 @@ export class EldritchMagicSystem {
       dominantPan,
       leftFaceRim,
       rightFaceRim,
+      activeGestureLabel,
     };
   }
 
