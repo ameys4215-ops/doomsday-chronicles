@@ -1,1178 +1,764 @@
-import React, { useEffect, useRef, useState } from 'react';
-import * as THREE from 'three';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, Check, RefreshCw, Smartphone, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ChronicleAudioEngine } from './audio/chronicleAudio';
+import { generateQrMatrix } from './utils/qrCode';
+import { ChronicleVisionPipeline, type VisionResult } from './vision/chronicleVision';
+import { MAX_CLONES, type CapturedClone } from './webgl/BookTome';
+import { ChroniclesScene, type ExperienceAct } from './webgl/ChroniclesScene';
 
-import { EldritchMagicSystem, HandMagicInput } from './three/eldritchMagic';
-import { FaceVfxSystem } from './three/faceVfx';
-import { createGlowSpriteTexture } from './three/proceduralTextures';
-import { ScreenVfxOverlay } from './three/screenVfx';
-import { UvHalfMaskSystem } from './three/uvHalfMask';
-import { FaceTrackingState, VisionTracker } from './three/visionTracker';
-import { AudioReactiveEngine } from './utils/audioAnalyzer';
-import { drawCompositeFrame, ReelRecorder } from './utils/reelRecorder';
-import { soundEngine } from './utils/soundEngine';
+const CAPTURE_DURATION_MS = 3000;
+const CAPTURE_INTERVAL_MS = 50; // 20 fps -> 60 frames
+const CONVERGENCE_DURATION_MS = 1800;
 
-type CameraSource = 'ar' | 'cursor';
-
-interface DebugTelemetry {
-  fps: number;
-  gpuName: string;
-  qualityPct: number;
-  statusNote: string;
-  browPct: number;
-  mouthPct: number;
-  overdrive: boolean;
-  handCount: number;
-  gesture: string;
-}
-
-export default function App() {
-  const mountRef = useRef<HTMLDivElement | null>(null);
+export function App() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sceneRef = useRef<ChroniclesScene | null>(null);
+  const visionRef = useRef<ChronicleVisionPipeline | null>(null);
+  const audioRef = useRef<ChronicleAudioEngine | null>(null);
 
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const magicRef = useRef<EldritchMagicSystem | null>(null);
-  const uvMaskRef = useRef<UvHalfMaskSystem | null>(null);
-  const recorderRef = useRef<ReelRecorder | null>(null);
-  const audioReactRef = useRef<AudioReactiveEngine | null>(null);
+  const clonesRef = useRef<CapturedClone[]>([]);
+  const [act, setAct] = useState<ExperienceAct>(1);
+  const [pageIndex, setPageIndex] = useState<number>(0); // 0=Front Cover, 1..5=Variants, 6=Convergence, 7=Closed Back
+  const [cloneCount, setCloneCount] = useState<number>(0);
+  const [captureProgress, setCaptureProgress] = useState<number | null>(null);
 
-  const [cameraSource, setCameraSource] = useState<CameraSource>('ar');
-  const [hasLiveVideo, setHasLiveVideo] = useState(false);
-  const [faceLock, setFaceLock] = useState(false);
-  const [handStateLabel, setHandStateLabel] = useState('STANDBY');
-  const [handActive, setHandActive] = useState(false);
-  const [powerPct, setPowerPct] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [vfxEnabled, setVfxEnabled] = useState(true);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [snapshotSaved, setSnapshotSaved] = useState(false);
+  const [hasWebcam, setHasWebcam] = useState<boolean>(false);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [demoMode, setDemoMode] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(true);
+  const [statusLabel, setStatusLabel] = useState<string>('INITIALIZING');
 
-  // Developer-only debug drawer (hidden by default)
-    const [debugOpen, setDebugOpen] = useState(false);
-  const [devWireframe, setDevWireframe] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [micActive, setMicActive] = useState(false);
-  const [trackLabel, setTrackLabel] = useState('');
-  const [debugInfo, setDebugInfo] = useState<DebugTelemetry>({
-    fps: 60,
-    gpuName: 'Detecting...',
-    qualityPct: 100,
-    statusNote: 'INITIALIZING',
-    browPct: 0,
-    mouthPct: 0,
-    overdrive: false,
+  // 9:16 Reel Recorder, Safe Frame & Auto-Fit
+  const [showSafeFrame, setShowSafeFrame] = useState<boolean>(false);
+  const [fitReel916, setFitReel916] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < window.innerHeight : false
+  );
+  const [isRecordingReel, setIsRecordingReel] = useState<boolean>(false);
+  const fitReel916Ref = useRef(fitReel916);
+  fitReel916Ref.current = fitReel916;
+  const reelRecorderRef = useRef<MediaRecorder | null>(null);
+  const reelCropRafRef = useRef<number>(0);
+
+  // Record From Phone QR Modal
+  const [phoneModalOpen, setPhoneModalOpen] = useState<boolean>(false);
+  const [mobileUrl, setMobileUrl] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.href : 'http://localhost:5173'
+  );
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const touchStartXRef = useRef<number | null>(null);
+
+  const actRef = useRef(act);
+  actRef.current = act;
+  const pageIndexRef = useRef(pageIndex);
+  pageIndexRef.current = pageIndex;
+  const hasWebcamRef = useRef(hasWebcam);
+  hasWebcamRef.current = hasWebcam;
+  const demoModeRef = useRef(demoMode);
+  demoModeRef.current = demoMode;
+
+  const pointerOrbitRef = useRef({ x: 0, y: 0 });
+  const convergenceStartRef = useRef<number>(0);
+  const cachedVisionRef = useRef<VisionResult>({
+    maskData: null,
+    maskWidth: 0,
+    maskHeight: 0,
     handCount: 0,
-    gesture: 'STANDBY',
+    parallaxX: 0,
+    parallaxY: 0,
+    swipeTriggered: false,
   });
 
-  const cameraSourceRef = useRef<CameraSource>('ar');
-  const vfxEnabledRef = useRef(true);
-  const manualOverdriveRef = useRef(false);
-  const manualBrowRef = useRef(0);
-  const manualMouthRef = useRef(0);
-  const flashImpulseRef = useRef(0);
-  const statusNoteRef = useRef('INITIALIZING');
-
-  const cursorStateRef = useRef({
-    nx: 0,
-    ny: 0,
-    leftDown: false,
-    rightDown: false,
-    shiftDown: false,
-    clawDown: false,
-    shieldToggled: false,
-    timeTwist: 0,
+  const recordingRef = useRef<{
+    active: boolean;
+    startMs: number;
+    lastSampleMs: number;
+    frames: Uint8Array[];
+    slot: number;
+  }>({
+    active: false,
+    startMs: 0,
+    lastSampleMs: 0,
+    frames: [],
+    slot: 0,
   });
 
+  // Initialize webcam + MediaPipe ImageSegmenter & HandLandmarker
   useEffect(() => {
-    cameraSourceRef.current = cameraSource;
-  }, [cameraSource]);
-
-  useEffect(() => {
-    vfxEnabledRef.current = vfxEnabled;
-  }, [vfxEnabled]);
-
-  useEffect(() => {
-    recorderRef.current = new ReelRecorder();
-    const analyzer = new AudioReactiveEngine();
-    audioReactRef.current = analyzer;
-
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-
-    return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
-      analyzer.dispose();
-    };
-  }, []);
-
-  // Camera + MediaPipe Unified Lifecycle (auto-fallback to Cursor VFX if camera unavailable)
-  useEffect(() => {
-    let activeStream: MediaStream | null = null;
+    let stream: MediaStream | null = null;
     let cancelled = false;
-    const tracker = new VisionTracker();
-    (window as unknown as { __visionTracker?: VisionTracker }).__visionTracker = tracker;
 
-    const startOptics = async () => {
-      if (cameraSource !== 'ar') {
-        setHasLiveVideo(false);
-        setFaceLock(false);
-        statusNoteRef.current = 'CURSOR FALLBACK ACTIVE';
+    const setup = async () => {
+      if (demoMode) {
+        setStatusLabel('DEMO MODE');
         return;
       }
-
-      statusNoteRef.current = 'REQUESTING CAMERA';
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        if (!cancelled) {
-          setCameraSource('cursor');
-          setHasLiveVideo(false);
-          statusNoteRef.current = 'CURSOR FALLBACK AUTO-ACTIVE';
-        }
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setDemoMode(true);
+        setHasWebcam(false);
+        setStatusLabel('DEMO MODE');
         return;
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'user',
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
+        setStatusLabel('CONNECTING CAMERA');
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode },
           audio: false,
         });
-
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-
-        activeStream = stream;
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          await video.play().catch(() => {});
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
         }
-        setHasLiveVideo(true);
-        statusNoteRef.current = 'LOADING NEURAL MODELS';
-        await tracker.init();
+        setHasWebcam(true);
+
+        if (!visionRef.current) {
+          visionRef.current = new ChronicleVisionPipeline();
+        }
+        setStatusLabel('LOADING AI MODELS');
+        await visionRef.current.init();
         if (!cancelled) {
-          statusNoteRef.current = 'AR TRACKING LIVE';
+          setStatusLabel('AR READY');
         }
       } catch {
         if (!cancelled) {
-          setHasLiveVideo(false);
-          setCameraSource('cursor');
-          statusNoteRef.current = 'CURSOR FALLBACK AUTO-ACTIVE';
+          setHasWebcam(false);
+          setDemoMode(true);
+          setStatusLabel('DEMO MODE');
         }
       }
     };
 
-    startOptics();
+    void setup();
 
     return () => {
       cancelled = true;
-      if (activeStream) {
-        activeStream.getTracks().forEach((t) => t.stop());
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
       }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-      setHasLiveVideo(false);
-      tracker.dispose();
     };
-  }, [cameraSource]);
+  }, [demoMode, facingMode]);
 
-  // Unified Transparent Three.js WebGL VFX Pipeline + Intel Iris Adaptive Scaling
-  useEffect(() => {
-    const container = mountRef.current;
-    if (!container) return undefined;
+  const startAct2Convergence = useCallback(() => {
+    convergenceStartRef.current = performance.now();
+    actRef.current = 2;
+    setAct(2);
+    audioRef.current?.playBookSummon();
+  }, []);
 
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        preserveDrawingBuffer: true,
-        powerPreference: 'high-performance',
-      });
-    } catch {
-      return undefined;
+  const startCaptureClone = useCallback(() => {
+    if (actRef.current !== 1) return;
+    if (recordingRef.current.active) return;
+    if (clonesRef.current.length >= MAX_CLONES) return;
+
+    sceneRef.current?.triggerFlash();
+    const now = performance.now();
+    recordingRef.current = {
+      active: true,
+      startMs: now,
+      lastSampleMs: 0,
+      frames: [],
+      slot: clonesRef.current.length,
+    };
+    setCaptureProgress(0);
+  }, []);
+
+  const handleQuickDemoFill = useCallback(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    const now = performance.now();
+    const v = cachedVisionRef.current;
+    const filled = scene.generateQuickDemoClones(
+      videoRef.current,
+      v.maskData,
+      v.maskWidth,
+      v.maskHeight,
+      hasWebcamRef.current,
+      demoModeRef.current,
+      now
+    );
+    clonesRef.current = filled;
+    setCloneCount(MAX_CLONES);
+    recordingRef.current.active = false;
+    setCaptureProgress(null);
+    startAct2Convergence();
+  }, [startAct2Convergence]);
+
+  const advanceBookPage = useCallback(() => {
+    const currentAct = actRef.current;
+    if (currentAct !== 3 && currentAct !== 4) return;
+
+    const currentPage = pageIndexRef.current;
+    if (currentPage >= 7) return;
+
+    const nextPage = currentPage + 1;
+    if (currentPage >= 0 && currentPage <= 6) {
+      sceneRef.current?.triggerPageTurn(currentPage, nextPage);
     }
 
-    rendererRef.current = renderer;
+    pageIndexRef.current = nextPage;
+    setPageIndex(nextPage);
 
-    // Detect GPU tier (Intel Iris / UHD / integrated vs discrete) for adaptive DPR & particle budget
-    let gpuName = 'WebGL GPU';
-    let isIntegratedGpu = false;
-    try {
-      const gl = renderer.getContext();
-      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-      if (dbg) {
-        gpuName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || 'WebGL GPU');
+    if (nextPage === 6) {
+      actRef.current = 4;
+      setAct(4);
+      audioRef.current?.playPageTurn();
+    } else if (nextPage === 7) {
+      actRef.current = 4;
+      setAct(4);
+      sceneRef.current?.triggerClaspBurst();
+      audioRef.current?.playBookClose();
+    } else {
+      audioRef.current?.playPageTurn();
+    }
+  }, []);
+
+  const handleReplayBook = useCallback(() => {
+    pageIndexRef.current = 0;
+    setPageIndex(0);
+    actRef.current = 3;
+    setAct(3);
+  }, []);
+
+  const handleNewCapture = useCallback(() => {
+    clonesRef.current = [];
+    setCloneCount(0);
+    pageIndexRef.current = 0;
+    setPageIndex(0);
+    actRef.current = 1;
+    setAct(1);
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const next = !muted;
+    setMuted(next);
+    audioRef.current?.setMuted(next);
+  }, [muted]);
+
+  const handleToggleReelRecord = useCallback(() => {
+    if (isRecordingReel && reelRecorderRef.current) {
+      reelRecorderRef.current.stop();
+      return;
+    }
+
+    const srcCanvas = canvasRef.current;
+    if (!srcCanvas) return;
+
+    // 720x1280 9:16 vertical crop canvas (excludes HTML HUD overlays)
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = 720;
+    cropCanvas.height = 1280;
+    const cropCtx = cropCanvas.getContext('2d');
+    if (!cropCtx) return;
+
+    setShowSafeFrame(true);
+    setFitReel916(true);
+    setIsRecordingReel(true);
+
+    const drawCropFrame = () => {
+      const sw = srcCanvas.width;
+      const sh = srcCanvas.height;
+      const targetAspect = 9 / 16;
+      const srcAspect = sw / Math.max(1, sh);
+
+      let cw = sw;
+      let ch = sh;
+      let sx = 0;
+      let sy = 0;
+      if (srcAspect > targetAspect) {
+        cw = sh * targetAspect;
+        sx = (sw - cw) * 0.5;
       } else {
-        gpuName = String(gl.getParameter(gl.RENDERER) || 'WebGL GPU');
+        ch = sw / targetAspect;
+        sy = (sh - ch) * 0.5;
       }
-      const lower = gpuName.toLowerCase();
-      isIntegratedGpu =
-        lower.includes('intel') ||
-        lower.includes('iris') ||
-        lower.includes('uhd') ||
-        lower.includes('swiftshader');
-    } catch {
-      // Keep default
-    }
-
-    const baseDprCap = isIntegratedGpu ? 1.35 : 1.75;
-    let currentDpr = Math.min(window.devicePixelRatio || 1, baseDprCap);
-    let qualityScale = isIntegratedGpu ? 0.82 : 1.0;
-
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    renderer.setPixelRatio(currentDpr);
-    renderer.setSize(w, h);
-    renderer.setClearColor(0x000000, 0);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
-    container.appendChild(renderer.domElement);
-
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 100);
-    const baseCamPos = new THREE.Vector3(0, 0, 5.2);
-    const targetCamPos = new THREE.Vector3(0, 0, 5.2);
-    camera.position.copy(baseCamPos);
-
-    // Unified Atmospheric Particles (emerald & metallic gold motes floating in depth)
-    const dustCount = 150;
-    const dustPositions = new Float32Array(dustCount * 3);
-    const dustColors = new Float32Array(dustCount * 3);
-    const cGreen = new THREE.Color('#10B981');
-    const cGold = new THREE.Color('#F59E0B');
-    for (let i = 0; i < dustCount; i += 1) {
-      dustPositions[i * 3] = (Math.random() - 0.5) * 12;
-      dustPositions[i * 3 + 1] = (Math.random() - 0.5) * 8;
-      dustPositions[i * 3 + 2] = -3.8 + Math.random() * 4.2;
-      const c = i % 4 === 0 ? cGold : cGreen;
-      dustColors[i * 3] = c.r;
-      dustColors[i * 3 + 1] = c.g;
-      dustColors[i * 3 + 2] = c.b;
-    }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
-    dustGeo.setAttribute('color', new THREE.BufferAttribute(dustColors, 3));
-    const dustTex = createGlowSpriteTexture();
-    const dustMat = new THREE.PointsMaterial({
-      size: 0.085,
-      map: dustTex,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.48,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const dustPoints = new THREE.Points(dustGeo, dustMat);
-    scene.add(dustPoints);
-
-    const faceVfx = new FaceVfxSystem(scene);
-    const uvHalfMask = new UvHalfMaskSystem(scene);
-    uvHalfMask.initEnvironment(renderer);
-    uvMaskRef.current = uvHalfMask;
-    const magic = new EldritchMagicSystem(scene);
-    magicRef.current = magic;
-    const screenOverlay = new ScreenVfxOverlay(scene);
-
-    const applyQualityBudget = (scale: number) => {
-      faceVfx.setQualityScale(scale);
-      uvHalfMask.setQualityScale(scale);
-      magic.setQualityScale(scale);
-      dustGeo.setDrawRange(0, Math.max(48, Math.round(dustCount * scale)));
+      cropCtx.drawImage(srcCanvas, sx, sy, cw, ch, 0, 0, 720, 1280);
+      reelCropRafRef.current = requestAnimationFrame(drawCropFrame);
     };
-    applyQualityBudget(qualityScale);
+    drawCropFrame();
+
+    const videoStream = cropCanvas.captureStream(30);
+    const audioStream = audioRef.current?.getAudioStream();
+    const tracks = [...videoStream.getVideoTracks()];
+    if (audioStream) {
+      tracks.push(...audioStream.getAudioTracks());
+    }
+    const combined = new MediaStream(tracks);
+
+    const mimeType = MediaRecorder.isTypeSupported('video/mp4')
+      ? 'video/mp4'
+      : MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+        ? 'video/webm;codecs=vp9'
+        : 'video/webm';
+    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+
+    const chunks: Blob[] = [];
+    const recorder = new MediaRecorder(combined, { mimeType, videoBitsPerSecond: 6_000_000 });
+    reelRecorderRef.current = recorder;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) chunks.push(ev.data);
+    };
+    recorder.onstop = () => {
+      cancelAnimationFrame(reelCropRafRef.current);
+      setIsRecordingReel(false);
+      reelRecorderRef.current = null;
+      const blob = new Blob(chunks, { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `doomsday-chronicles-9x16-${Date.now()}.${ext}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    };
+
+    recorder.start(250);
+  }, [isRecordingReel]);
+
+  const handleCopyMobileLink = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(mobileUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
+  }, [mobileUrl]);
+
+  const qrMatrix = useMemo(() => generateQrMatrix(mobileUrl || 'http://localhost:5173'), [mobileUrl]);
+
+  // Keyboard controls: Spacebar / Right Arrow
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (actRef.current === 1) {
+          startCaptureClone();
+        } else if (actRef.current === 3 || actRef.current === 4) {
+          advanceBookPage();
+        }
+      } else if (e.code === 'ArrowRight') {
+        if (actRef.current === 3 || actRef.current === 4) {
+          e.preventDefault();
+          advanceBookPage();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [startCaptureClone, advanceBookPage]);
+
+  // Main 60fps WebGL & Vision Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const scene = new ChroniclesScene(canvas);
+    sceneRef.current = scene;
+
+    const audio = new ChronicleAudioEngine();
+    audioRef.current = audio;
 
     const handleResize = () => {
-      const nw = window.innerWidth;
-      const nh = window.innerHeight;
-      camera.aspect = nw / nh;
-      camera.updateProjectionMatrix();
-      renderer.setPixelRatio(currentDpr);
-      renderer.setSize(nw, nh);
+      scene.resize(window.innerWidth, window.innerHeight);
     };
     window.addEventListener('resize', handleResize);
 
-    const updatePointer = (e: PointerEvent) => {
-      cursorStateRef.current.nx = (e.clientX / window.innerWidth) * 2 - 1;
-      cursorStateRef.current.ny = -((e.clientY / window.innerHeight) * 2 - 1);
-      cursorStateRef.current.shiftDown = e.shiftKey;
-    };
-
-    const triggerUnifiedClash = (origin: THREE.Vector3, pan: number) => {
-      magic.triggerIncursionClash(origin);
-      uvHalfMask.triggerAstralEcho();
-      flashImpulseRef.current = 1.0;
-      soundEngine.playLightningCrack(1.6, pan);
-      soundEngine.vibrate([45, 25, 65]);
-    };
-
-    const onPointerDown = (e: PointerEvent) => {
-      soundEngine.unlock();
-      if ((e.target as HTMLElement)?.closest('button, input, label, [data-ui-control="true"]')) return;
-      updatePointer(e);
-
-      if (e.button === 1) {
-        cursorStateRef.current.clawDown = true;
-      } else if (e.button === 2) {
-        cursorStateRef.current.rightDown = true;
-      } else {
-        cursorStateRef.current.leftDown = true;
-      }
-    };
-
-    const onPointerUp = (e: PointerEvent) => {
-      if (e.button === 1) {
-        cursorStateRef.current.clawDown = false;
-      } else if (e.button === 2) {
-        cursorStateRef.current.rightDown = false;
-      } else {
-        cursorStateRef.current.leftDown = false;
-      }
-    };
-
-    const onDoubleClick = (e: MouseEvent) => {
-      if ((e.target as HTMLElement)?.closest('button, input, label, [data-ui-control="true"]')) return;
-      if (cameraSourceRef.current !== 'cursor' || !vfxEnabledRef.current) return;
-      const nx = (e.clientX / window.innerWidth) * 2 - 1;
-      const ny = -((e.clientY / window.innerHeight) * 2 - 1);
-      const vFov = THREE.MathUtils.degToRad(camera.fov);
-      const spanY = 2 * Math.tan(vFov / 2) * baseCamPos.z;
-      const spanX = spanY * camera.aspect;
-      triggerUnifiedClash(new THREE.Vector3(nx * (spanX * 0.4), ny * (spanY * 0.4), 0.5), nx);
-    };
-
-    const onContextMenu = (e: MouseEvent) => {
-      if (cameraSourceRef.current === 'cursor') {
-        e.preventDefault();
-      }
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      if (cameraSourceRef.current === 'cursor') {
-        cursorStateRef.current.timeTwist = THREE.MathUtils.clamp(
-          cursorStateRef.current.timeTwist - e.deltaY * 0.002,
-          -1.6,
-          1.6
-        );
-      }
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-      cursorStateRef.current.shiftDown = e.shiftKey;
-      if (e.code === 'Space' && cameraSourceRef.current === 'cursor' && vfxEnabledRef.current) {
-        e.preventDefault();
-        triggerUnifiedClash(new THREE.Vector3(0, 0, 0.5), 0);
-      } else if (e.key === 'd' || e.key === 'D') {
-        setDebugOpen((prev) => !prev);
-      } else if (e.key === 'c' || e.key === 'C') {
-        cursorStateRef.current.clawDown = !cursorStateRef.current.clawDown;
-      } else if (e.key === 'o' || e.key === 'O') {
-        manualOverdriveRef.current = !manualOverdriveRef.current;
-      } else if (e.key === 's' || e.key === 'S') {
-        cursorStateRef.current.shieldToggled = !cursorStateRef.current.shieldToggled;
-      } else if (e.key === 'q' || e.key === 'Q') {
-        cursorStateRef.current.timeTwist = Math.max(-1.6, cursorStateRef.current.timeTwist - 0.35);
-      } else if (e.key === 'e' || e.key === 'E') {
-        cursorStateRef.current.timeTwist = Math.min(1.6, cursorStateRef.current.timeTwist + 0.35);
-      } else if (e.key === 'v' || e.key === 'V') {
-        setVfxEnabled((prev) => !prev);
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      cursorStateRef.current.shiftDown = e.shiftKey;
-    };
-
-    window.addEventListener('pointermove', updatePointer, { passive: true });
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('dblclick', onDoubleClick);
-    window.addEventListener('contextmenu', onContextMenu);
-    window.addEventListener('wheel', onWheel, { passive: true });
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-
     let rafId = 0;
-    let lastTime = performance.now();
-    let lastHudSync = 0;
-    let emaDt = 1 / 60;
-    let prevFaceLock = false;
-    let prevOverdrive = false;
-    let prevHandLabel = 'STANDBY';
-    let prevHandActive = false;
-    let overdriveStrength = 0;
-    let sovereignPower = 0;
-    let lastReportedPower = -1;
-    let pillarsSmooth = 0;
+    let lastVideoTime = -1;
+    let lastProgressReport = 0;
 
-    // Reusable cursor-fallback vectors
-    const cursorPos = new THREE.Vector3();
-    const cursorPosMirror = new THREE.Vector3();
-    const cursorQuat = new THREE.Quaternion();
-    const cursorEuler = new THREE.Euler();
-    const faceQuat = new THREE.Quaternion();
-    const faceEuler = new THREE.Euler();
-    const emptyHandA: HandMagicInput = {
-      active: false,
-      gesture: 'none',
-      position: new THREE.Vector3(),
-      quaternion: new THREE.Quaternion(),
-    };
-    const emptyHandB: HandMagicInput = {
-      active: false,
-      gesture: 'none',
-      position: new THREE.Vector3(),
-      quaternion: new THREE.Quaternion(),
-    };
+    const loop = (now: number) => {
+      rafId = requestAnimationFrame(loop);
 
-    const animate = (nowMs: number) => {
-      const rawDt = Math.max(0.001, (nowMs - lastTime) / 1000);
-      const dt = Math.min(0.05, rawDt);
-      lastTime = nowMs;
-      const timeSec = nowMs / 1000;
+      const currentAct = actRef.current;
+      const video = videoRef.current;
+      const isDemo = demoModeRef.current;
+      const webcamActive = hasWebcamRef.current;
 
-      // Adaptive Intel Iris iGPU frame-time governor
-      emaDt = emaDt * 0.92 + Math.min(0.08, rawDt) * 0.08;
-      if (nowMs - lastHudSync > 450) {
-        if (emaDt > 0.025 && qualityScale > 0.52) {
-          qualityScale = Math.max(0.52, qualityScale - 0.08);
-          if (currentDpr > 1.0) {
-            currentDpr = Math.max(1.0, currentDpr - 0.2);
-            renderer.setPixelRatio(currentDpr);
-            renderer.setSize(window.innerWidth, window.innerHeight);
+      if (!isDemo && webcamActive && video && visionRef.current?.isReady()) {
+        if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          const needSeg = currentAct === 1;
+          const needHands = currentAct === 3 || currentAct === 4;
+          cachedVisionRef.current = visionRef.current.detect(video, now, needSeg, needHands);
+
+          if (needHands && cachedVisionRef.current.swipeTriggered) {
+            advanceBookPage();
           }
-          applyQualityBudget(qualityScale);
-        } else if (emaDt < 0.0185 && qualityScale < (isIntegratedGpu ? 0.9 : 1.0)) {
-          qualityScale = Math.min(isIntegratedGpu ? 0.9 : 1.0, qualityScale + 0.05);
-          applyQualityBudget(qualityScale);
         }
       }
 
-      const vfxOn = vfxEnabledRef.current;
-      const videoEl = videoRef.current!;
-      const isAR = cameraSourceRef.current === 'ar';
-      const hasVideoFrame = isAR && videoEl && videoEl.readyState >= 2;
+      // Act 1: 3.0s Clone Recording
+      const rec = recordingRef.current;
+      if (currentAct === 1 && rec.active) {
+        const elapsed = now - rec.startMs;
+        if (elapsed - rec.lastSampleMs >= CAPTURE_INTERVAL_MS) {
+          rec.lastSampleMs = elapsed;
+          const phase = Math.min(1, elapsed / CAPTURE_DURATION_MS);
+          const v = cachedVisionRef.current;
+          const frame = scene.captureCloneFrame(
+            video,
+            v.maskData,
+            v.maskWidth,
+            v.maskHeight,
+            isDemo,
+            phase,
+            rec.slot
+          );
+          rec.frames.push(frame);
+        }
 
-      // Keep atmospheric dust subtle across AR & Cursor scenes
-      dustPoints.visible = vfxOn;
-      dustMat.opacity = hasVideoFrame ? 0.16 : 0.34;
+        if (now - lastProgressReport > 60) {
+          lastProgressReport = now;
+          setCaptureProgress(Math.min(1, elapsed / CAPTURE_DURATION_MS));
+        }
 
-      const vFov = THREE.MathUtils.degToRad(camera.fov);
-      const spanY = 2 * Math.tan(vFov / 2) * baseCamPos.z;
-      const spanX = spanY * camera.aspect;
-      const videoAspect =
-        hasVideoFrame && videoEl.videoWidth && videoEl.videoHeight
-          ? videoEl.videoWidth / videoEl.videoHeight
-          : 16 / 9;
+        if (elapsed >= CAPTURE_DURATION_MS) {
+          rec.active = false;
+          setCaptureProgress(null);
+          if (rec.frames.length > 0 && clonesRef.current.length < MAX_CLONES) {
+            const nextClones = [
+              ...clonesRef.current,
+              { id: Date.now(), frames: rec.frames, createdAt: now },
+            ];
+            clonesRef.current = nextClones;
+            setCloneCount(nextClones.length);
+            audio.playCloneLock(nextClones.length - 1);
+            scene.triggerFlash();
 
-      const audioSample = audioReactRef.current?.sample() || {
-        bass: 0,
-        beatHit: false,
-        active: false,
-      };
-      if (audioSample.beatHit) {
-        flashImpulseRef.current = Math.max(flashImpulseRef.current, 0.32);
-      }
-      flashImpulseRef.current = Math.max(0, flashImpulseRef.current - dt * 2.6);
-
-      let faceDetected = false;
-      let overdriveActive = manualOverdriveRef.current || (audioSample.active && audioSample.bass > 0.72);
-
-      let faceState: FaceTrackingState = {
-        detected: false,
-        leftPupil: new THREE.Vector3(-0.36, 0.28, 0.15),
-        rightPupil: new THREE.Vector3(0.36, 0.28, 0.15),
-        leftTemple: new THREE.Vector3(-0.72, 0.36, 0.08),
-        rightTemple: new THREE.Vector3(0.72, 0.36, 0.08),
-        leftCheek: new THREE.Vector3(-0.75, -0.04, 0.1),
-        rightCheek: new THREE.Vector3(0.75, -0.04, 0.1),
-        scale: 1.0,
-        quaternion: faceQuat.identity(),
-        browFurrow: manualBrowRef.current,
-        mouthOpen: manualMouthRef.current,
-        overdrive: false,
-        rawLandmarks: null,
-      };
-
-      const handInputs: [HandMagicInput, HandMagicInput] = [emptyHandA, emptyHandB];
-      emptyHandA.active = false;
-      emptyHandA.gesture = 'none';
-      emptyHandB.active = false;
-      emptyHandB.gesture = 'none';
-
-      const tracker = (window as unknown as { __visionTracker?: VisionTracker }).__visionTracker;
-
-      if (hasVideoFrame && tracker && tracker.isReady()) {
-        const detection = tracker.detect(videoEl, nowMs, spanX, spanY, camera.aspect, false);
-        faceState = detection.face;
-        faceDetected = detection.face.detected;
-        if (detection.face.overdrive) overdriveActive = true;
-        handInputs[0] = detection.hands[0];
-        handInputs[1] = detection.hands[1];
-      } else if (!isAR) {
-        const cs = cursorStateRef.current;
-        const cx = cs.nx * 0.24;
-        const cy = cs.ny * 0.16;
-        const eyeSep = 0.36;
-        faceEuler.set(-cs.ny * 0.22, cs.nx * 0.32, 0, 'YXZ');
-        faceQuat.setFromEuler(faceEuler);
-
-        const browVal = Math.max(manualBrowRef.current, overdriveActive ? 0.9 : 0);
-        const mouthVal = Math.max(manualMouthRef.current, overdriveActive ? 0.9 : 0);
-
-        faceState.detected = true;
-        faceState.leftPupil.set(cx - eyeSep, cy + 0.32, 0.15);
-        faceState.rightPupil.set(cx + eyeSep, cy + 0.32, 0.15);
-        faceState.leftTemple.set(cx - 0.72, cy + 0.38, 0.08);
-        faceState.rightTemple.set(cx + 0.72, cy + 0.38, 0.08);
-        faceState.leftCheek.set(cx - 0.74, cy + 0.02, 0.1);
-        faceState.rightCheek.set(cx + 0.74, cy + 0.02, 0.1);
-        faceState.scale = 1.0;
-        faceState.quaternion = faceQuat;
-        faceState.browFurrow = browVal;
-        faceState.mouthOpen = mouthVal;
-        faceState.overdrive = overdriveActive || (browVal > 0.4 && mouthVal > 0.35);
-        if (faceState.overdrive) overdriveActive = true;
-
-        cursorPos.set(cs.nx * (spanX * 0.4), cs.ny * (spanY * 0.4), 0.55);
-        cursorEuler.set(-cs.ny * 0.35, cs.nx * 0.45, 0);
-        cursorQuat.setFromEuler(cursorEuler);
-
-        if (cs.clawDown) {
-          emptyHandA.active = true;
-          emptyHandA.gesture = 'claw';
-          emptyHandA.position.copy(cursorPos);
-          emptyHandA.quaternion.copy(cursorQuat);
-          if (cs.shiftDown) {
-            cursorPosMirror.set(-cursorPos.x, cursorPos.y, 0.55);
-            emptyHandB.active = true;
-            emptyHandB.gesture = 'claw';
-            emptyHandB.position.copy(cursorPosMirror);
-            emptyHandB.quaternion.copy(cursorQuat);
+            // Instant transition to Act 2 when 5th clone finishes capturing
+            if (nextClones.length >= MAX_CLONES) {
+              startAct2Convergence();
+            }
           }
-        } else if (cs.leftDown) {
-          emptyHandA.active = true;
-          emptyHandA.gesture = 'closed_fist';
-          emptyHandA.position.copy(cursorPos);
-          emptyHandA.quaternion.copy(cursorQuat);
-          if (cs.shiftDown) {
-            cursorPosMirror.set(-cursorPos.x, cursorPos.y, 0.55);
-            emptyHandB.active = true;
-            emptyHandB.gesture = 'closed_fist';
-            emptyHandB.position.copy(cursorPosMirror);
-            emptyHandB.quaternion.copy(cursorQuat);
-          }
-        } else if (cs.rightDown || cs.shieldToggled) {
-          emptyHandA.active = true;
-          emptyHandA.gesture = 'open_palm';
-          emptyHandA.position.copy(cursorPos);
-          emptyHandA.quaternion.copy(cursorQuat);
-          emptyHandA.palmRoll = cs.timeTwist;
         }
       }
 
-      if (faceDetected !== prevFaceLock) {
-        prevFaceLock = faceDetected;
-        setFaceLock(faceDetected);
-        if (faceDetected) soundEngine.playFaceLock();
-      }
-      if (overdriveActive !== prevOverdrive) {
-        prevOverdrive = overdriveActive;
-        if (overdriveActive) soundEngine.playOverdrivePulse();
-      }
-
-      const audioOverdriveBoost = audioSample.active ? audioSample.bass * 0.75 : 0;
-      const targetOverdrive = overdriveActive ? 1 : Math.max(audioOverdriveBoost, faceState.mouthOpen * 0.35);
-      overdriveStrength += (targetOverdrive - overdriveStrength) * Math.min(1, dt * 8);
-      soundEngine.setOverdrivePitch(overdriveStrength);
-
-      // Update Hand Magic (Mandala, Fist Lightning, Claw Core, Dual Plasma, Hands Together Clash)
-      const activeHands: [HandMagicInput, HandMagicInput] = vfxOn
-        ? handInputs
-        : [emptyHandA, emptyHandB];
-      if (!vfxOn) {
-        emptyHandA.active = false;
-        emptyHandB.active = false;
+      // Act 2: 1.8s Arcane Convergence Transition -> Act 3 Closed Front Cover
+      let convProgress = 0;
+      if (currentAct === 2) {
+        convProgress = Math.min(1, (now - convergenceStartRef.current) / CONVERGENCE_DURATION_MS);
+        if (convProgress >= 1) {
+          actRef.current = 3;
+          setAct(3);
+          pageIndexRef.current = 0;
+          setPageIndex(0);
+        }
       }
 
-      const magicState = magic.update(
-        activeHands,
-        timeSec,
-        dt,
-        audioSample.active ? audioSample.bass : 0
+      const v = cachedVisionRef.current;
+      const orbitX =
+        v.handCount > 0 ? v.parallaxX : pointerOrbitRef.current.x;
+      const orbitY =
+        v.handCount > 0 ? v.parallaxY : pointerOrbitRef.current.y;
+
+      scene.update(
+        actRef.current,
+        pageIndexRef.current,
+        convProgress,
+        video,
+        webcamActive,
+        isDemo,
+        clonesRef.current,
+        orbitX,
+        orbitY,
+        now,
+        fitReel916Ref.current
       );
-
-      if (vfxOn) {
-        if (magicState.lightningActive) {
-          soundEngine.playLightningCrack(magicState.clawActive ? 1.25 : 1.0, magicState.dominantPan);
-        }
-        if (magicState.shieldActive) {
-          soundEngine.playShieldHum(magicState.dominantPan);
-        }
-        if (magicState.riftSpawned) {
-          soundEngine.playShieldHum(magicState.dominantPan);
-          soundEngine.vibrate(25);
-        }
-        if (magicState.clashTriggered) {
-          soundEngine.playLightningCrack(1.6, 0);
-          soundEngine.vibrate([45, 25, 65]);
-          uvHalfMask.triggerAstralEcho();
-          flashImpulseRef.current = 1.0;
-        }
-      }
-
-      // Sovereign Power Meter (unified meter reacting to Overdrive, expressions, claw/lightning/dual hands)
-      const activeHandCount = (handInputs[0].active ? 1 : 0) + (handInputs[1].active ? 1 : 0);
-      const anyActiveHand = activeHandCount > 0;
-      const expressionChargeRate =
-        (overdriveActive ? 0.28 : 0) +
-        (magicState.clawActive ? 0.16 : magicState.lightningActive ? 0.13 : magicState.shieldActive ? 0.08 : 0) +
-        (magicState.twoHandsActive ? 0.14 : 0) +
-        faceState.mouthOpen * 0.1 +
-        faceState.browFurrow * 0.06;
-
-      if (vfxOn && expressionChargeRate > 0.05) {
-        sovereignPower = Math.min(1.0, sovereignPower + dt * expressionChargeRate);
-        if (sovereignPower >= 0.995 && (overdriveActive || magicState.twoHandsActive)) {
-          sovereignPower = 0.35;
-          triggerUnifiedClash(new THREE.Vector3(0, 0, 0.45), 0);
-        }
-      } else {
-        sovereignPower = Math.max(0, sovereignPower - dt * 0.16);
-      }
-
-      const roundedPower = Math.round(sovereignPower * 100);
-      if (roundedPower !== lastReportedPower && Math.abs(roundedPower - lastReportedPower) >= 2) {
-        lastReportedPower = roundedPower;
-        setPowerPct(roundedPower);
-      }
-
-      if (anyActiveHand !== prevHandActive || magicState.activeGestureLabel !== prevHandLabel) {
-        prevHandActive = anyActiveHand;
-        prevHandLabel = magicState.activeGestureLabel;
-        setHandActive(anyActiveHand);
-        setHandStateLabel(magicState.activeGestureLabel);
-      }
-
-      const targetPillars =
-        vfxOn && (flashImpulseRef.current > 0.15 || (overdriveActive && sovereignPower > 0.82)) ? 0.48 : 0;
-      pillarsSmooth += (targetPillars - pillarsSmooth) * Math.min(1, dt * 5.0);
-
-      // Integrated Face Transformation (Always active when face detected & VFX enabled)
-      const showUvMask = vfxOn && isAR && faceDetected;
-      uvHalfMask.update(
-        faceState.rawLandmarks,
-        videoAspect,
-        camera.aspect,
-        spanX,
-        spanY,
-        showUvMask,
-        'half',
-        magicState.dominantHandPos,
-        magicState.clawActive ? 2.4 : magicState.lightningActive ? 1.85 : magicState.shieldActive ? 0.95 : 0.15,
-        overdriveStrength,
-        faceState.mouthOpen,
-        timeSec,
-        dt
-      );
-
-      const showFaceVfx = vfxOn && (!isAR || faceDetected);
-      faceVfx.update(
-        faceState,
-        overdriveStrength,
-        magicState.leftFaceRim,
-        magicState.rightFaceRim,
-        timeSec,
-        dt * magicState.timeScale,
-        showFaceVfx,
-        false,
-        showUvMask ? uvHalfMask.getAssemblyProgress() : 1.0
-      );
-
-      // Clean dark screen edges during normal play; trigger fractures ONLY on powerful clash / peak Overdrive events
-      const eventCrackIntensity =
-        flashImpulseRef.current > 0.04
-          ? Math.min(1.0, flashImpulseRef.current * 1.1)
-          : overdriveActive && sovereignPower > 0.72
-          ? (sovereignPower - 0.72) * 2.2
-          : 0;
-      screenOverlay.update(
-        camera,
-        timeSec,
-        vfxOn ? eventCrackIntensity : 0,
-        vfxOn ? pillarsSmooth : 0,
-        vfxOn ? flashImpulseRef.current : 0,
-        vfxOn ? flashImpulseRef.current * 0.7 : 0
-      );
-
-      if (dustPoints.visible) {
-        const activeDust = Math.max(48, Math.round(dustCount * qualityScale));
-        const arr = dustGeo.attributes.position.array as Float32Array;
-        const dDt = dt * magicState.timeScale;
-        for (let i = 0; i < activeDust; i += 1) {
-          const idx = i * 3;
-          arr[idx + 1] += dDt * 0.16;
-          if (arr[idx + 1] > 4) arr[idx + 1] = -4;
-          if (arr[idx + 1] < -4) arr[idx + 1] = 4;
-        }
-        dustGeo.attributes.position.needsUpdate = true;
-      }
-
-      // Camera Shake & Bass Depth Pulse
-      const shakeAmt = vfxOn
-        ? overdriveStrength * 0.025 + magicState.shockStrength + flashImpulseRef.current * 0.035
-        : 0;
-      const bassZoom = audioSample.active ? audioSample.bass * 0.14 : 0;
-      if (shakeAmt > 0.001) {
-        camera.position.set(
-          baseCamPos.x + (Math.random() - 0.5) * shakeAmt,
-          baseCamPos.y + (Math.random() - 0.5) * shakeAmt,
-          baseCamPos.z - bassZoom
-        );
-      } else {
-        targetCamPos.set(baseCamPos.x, baseCamPos.y, baseCamPos.z - bassZoom);
-        camera.position.lerp(targetCamPos, Math.min(1, dt * 10));
-      }
-
-      // Update Developer Debug Telemetry at ~2 Hz
-      if (nowMs - lastHudSync > 450) {
-        lastHudSync = nowMs;
-        setDebugInfo({
-          fps: Math.round(1 / Math.max(0.001, emaDt)),
-          gpuName,
-          qualityPct: Math.round(qualityScale * 100),
-          statusNote: statusNoteRef.current,
-          browPct: Math.round(faceState.browFurrow * 100),
-          mouthPct: Math.round(faceState.mouthOpen * 100),
-          overdrive: overdriveActive,
-          handCount: activeHandCount,
-          gesture: magicState.activeGestureLabel,
-        });
-      }
-
-      renderer.render(scene, camera);
-      rafId = requestAnimationFrame(animate);
     };
 
-    rafId = requestAnimationFrame(animate);
+    rafId = requestAnimationFrame(loop);
 
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
-      window.removeEventListener('pointermove', updatePointer);
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('dblclick', onDoubleClick);
-      window.removeEventListener('contextmenu', onContextMenu);
-      window.removeEventListener('wheel', onWheel);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-
-      screenOverlay.dispose();
-      uvHalfMask.dispose();
-      faceVfx.dispose();
-      magic.dispose();
-      dustGeo.dispose();
-      dustMat.dispose();
-      dustTex.dispose();
-      renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
-      }
-      rendererRef.current = null;
-      magicRef.current = null;
-      uvMaskRef.current = null;
+      scene.dispose();
+      audio.dispose();
     };
+  }, [advanceBookPage, startAct2Convergence]);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointerOrbitRef.current.x = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    pointerOrbitRef.current.y = -((e.clientY / Math.max(1, window.innerHeight)) * 2 - 1);
   }, []);
 
-  const handleToggleCameraSource = () => {
-    soundEngine.unlock();
-    soundEngine.playFaceLock();
-    setCameraSource((prev) => (prev === 'ar' ? 'cursor' : 'ar'));
-  };
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length > 0) {
+      touchStartXRef.current = e.touches[0].clientX;
+    }
+  }, []);
 
-  const handleToggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    soundEngine.setMuted(next);
-  };
-
-  const handleToggleVfx = () => {
-    soundEngine.unlock();
-    setVfxEnabled((prev) => !prev);
-  };
-
-  const handleToggleFullscreen = async () => {
-    try {
-      if (!document.fullscreenElement) {
-        await document.documentElement.requestFullscreen();
-      } else {
-        await document.exitFullscreen();
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLCanvasElement>) => {
+      if (touchStartXRef.current === null || e.changedTouches.length === 0) return;
+      const dx = e.changedTouches[0].clientX - touchStartXRef.current;
+      touchStartXRef.current = null;
+      if (Math.abs(dx) > 48 && (actRef.current === 3 || actRef.current === 4)) {
+        advanceBookPage();
       }
-    } catch {
-      // Ignore on unsupported browsers
-    }
-  };
+    },
+    [advanceBookPage]
+  );
 
-  const getCompositeInput = () => ({
-    glCanvas: rendererRef.current!.domElement,
-    videoEl: videoRef.current,
-    useVideoBackdrop: cameraSourceRef.current === 'ar',
-  });
-
-  const handleCaptureSnapshot = () => {
-    const renderer = rendererRef.current;
-    if (!renderer) return;
-
-    soundEngine.unlock();
-    soundEngine.playFaceLock();
-
-    const glCanvas = renderer.domElement;
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = glCanvas.width;
-    outCanvas.height = glCanvas.height;
-    const ctx = outCanvas.getContext('2d');
-    if (ctx) {
-      drawCompositeFrame(ctx, outCanvas.width, outCanvas.height, getCompositeInput());
-    }
-
-    const dataUrl = ctx ? outCanvas.toDataURL('image/png') : glCanvas.toDataURL('image/png');
-    const link = document.createElement('a');
-    link.href = dataUrl;
-    link.download = `DOOMSDAY-SOVEREIGN-VFX-${Date.now()}.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    setSnapshotSaved(true);
-    setTimeout(() => setSnapshotSaved(false), 2200);
-  };
-
-  // Developer Panel Helpers
-  const handleDevClash = () => {
-    soundEngine.unlock();
-    magicRef.current?.triggerIncursionClash(new THREE.Vector3(0, 0, 0.5));
-    uvMaskRef.current?.triggerAstralEcho();
-    flashImpulseRef.current = 1.0;
-    soundEngine.playLightningCrack(1.6, 0);
-  };
-
-  const handleDevToggleRecord = () => {
-    const recorder = recorderRef.current;
-    if (!recorder || !rendererRef.current) return;
-    if (recorder.isRecording()) {
-      recorder.stop();
-      setRecording(false);
-      return;
-    }
-    const started = recorder.start(
-      getCompositeInput,
-      [soundEngine.getMediaStream(), audioReactRef.current?.getTrackStream() || null],
-      (blob, ext) => {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `DOOMSDAY-REEL-${Date.now()}.${ext}`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-      }
-    );
-    if (started) setRecording(true);
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !audioReactRef.current) return;
-    setTrackLabel(audioReactRef.current.loadAudioFile(file));
-    setMicActive(false);
-  };
-
-  const handleToggleMic = async () => {
-    if (!audioReactRef.current) return;
-    const active = await audioReactRef.current.toggleMic();
-    setMicActive(active);
-    if (active) setTrackLabel('');
-  };
-
-  const showDomVideo = cameraSource === 'ar' && hasLiveVideo;
+  const actSubtitle =
+    act === 1
+      ? `ACT I // VARIANTS CAPTURED: ${cloneCount} / ${MAX_CLONES}`
+      : act === 2
+        ? 'ACT II // ARCANE CONVERGENCE'
+        : pageIndex === 0
+          ? 'ACT II // AVENGERS: DOOMSDAY — ISSUE #01'
+          : pageIndex <= 5
+            ? `ACT III // PAGE 0${pageIndex} — VARIANT 0${pageIndex}`
+            : pageIndex === 6
+              ? 'ACT IV // PAGE 06 — MULTIVERSE CONVERGENCE'
+              : 'ACT IV // CHRONICLES SEALED';
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#040608]">
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="audio/*"
-        onChange={handleFileChange}
-        className="hidden"
+    <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#030605]">
+      <video ref={videoRef} playsInline muted className="hidden" aria-hidden="true" />
+
+      <canvas
+        ref={canvasRef}
+        onPointerMove={handlePointerMove}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        className="block w-full h-full touch-pan-y"
       />
 
-      {/* Neutral Deep Obsidian Studio Backdrop (no heavy green cast) */}
-      <div
-        className="fixed inset-0 pointer-events-none"
-        style={{
-          background:
-            'radial-gradient(circle at 50% 42%, rgba(22, 27, 34, 0.42) 0%, rgba(7, 9, 12, 0.94) 68%, #020305 100%)',
-        }}
-        aria-hidden="true"
-      />
-
-      {/* Central Cinema-Graded Mirrored AR Camera (natural filmic contrast, zero green wash) */}
-      <video
-        ref={videoRef}
-        playsInline
-        muted
-        className={`fixed inset-0 w-full h-full object-cover transition-opacity duration-300 ${
-          showDomVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-        style={{
-          transform: 'scaleX(-1)',
-          filter: 'contrast(1.1) brightness(0.86) saturate(0.92)',
-        }}
-      />
-
-      {showDomVideo && (
-        <div
-          className="fixed inset-0 pointer-events-none"
-          style={{
-            background:
-              'radial-gradient(circle at 50% 45%, rgba(0,0,0,0) 38%, rgba(4,6,8,0.38) 74%, rgba(2,3,5,0.82) 100%)',
-          }}
-          aria-hidden="true"
-        />
+      {/* Subtle 9:16 Vertical Safe Frame Guide */}
+      {showSafeFrame && (
+        <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
+          <div className="h-full aspect-[9/16] max-w-full border-x border-dashed border-emerald-400/55 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] relative">
+            <span className="absolute top-3 left-1/2 -translate-x-1/2 rounded-full bg-emerald-950/80 border border-emerald-400/40 px-2.5 py-0.5 text-[10px] font-mono tracking-widest text-emerald-300">
+              9:16 REEL SAFE FRAME
+            </span>
+          </div>
+        </div>
       )}
 
-      {/* Transparent Three.js WebGL VFX Canvas */}
-      <div ref={mountRef} className="fixed inset-0 w-full h-full pointer-events-none" />
+      {/* Top-Left Minimal Telemetry */}
+      <div className="pointer-events-none fixed top-3 left-3 z-20 flex flex-col gap-0.5 hud-glass rounded-xl px-3 py-2 text-[10px] sm:text-[11px] font-mono tracking-wider text-emerald-300/90 max-w-[54vw] sm:max-w-none">
+        <div className="flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_8px_#10B981]" />
+          <span className="font-semibold text-emerald-100 truncate">
+            DOOMSDAY // CHRONICLES
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] sm:text-[10px] text-emerald-300/85 pl-3.5">
+          <span>{actSubtitle}</span>
+          <span className="text-amber-300/85 border-l border-emerald-500/25 pl-2">
+            {statusLabel}
+          </span>
+        </div>
+      </div>
 
-      {/* Minimal Cinematic HUD */}
-      <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-3 sm:p-5">
-        {/* Top Row: Branding + Tracking Indicators & Power Meter + Utility Controls */}
-        <div className="flex flex-wrap items-start justify-between gap-2.5">
-          {/* Top-Left: Small Branding + Face/Hand Indicators + Sovereign Power Meter */}
-          <div className="pointer-events-auto hud-glass rounded-xl px-3.5 py-2.5 min-w-[210px] space-y-1.5">
-            <div className="font-display text-[11px] font-bold tracking-[0.18em] text-amber-300/95">
-              DOOMSDAY: SOVEREIGN VFX
+      {/* Top-Right Reel Recorder, Phone QR, Demo Fill, Camera Flip & Mute */}
+      <div className="fixed top-3 right-3 z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 max-w-[42vw] sm:max-w-[65vw]">
+        <button
+          type="button"
+          onClick={() => {
+            setFitReel916((f) => !f);
+            setShowSafeFrame((s) => !s);
+          }}
+          title="Fit Entire Open Book Inside 9:16 Reel Frame"
+          className={`hud-glass rounded-full px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-medium tracking-wide transition-all cursor-pointer ${
+            fitReel916
+              ? 'bg-emerald-500/25 text-emerald-100 border-emerald-400/60'
+              : 'text-emerald-200/85 hover:text-emerald-50'
+          }`}
+        >
+          <span className="hidden sm:inline">📐 Fit Entire Book to 9:16</span>
+          <span className="sm:hidden">📐 Fit 9:16</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleToggleReelRecord}
+          className={`hud-glass rounded-full px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-semibold tracking-wide transition-all cursor-pointer flex items-center gap-1.5 ${
+            isRecordingReel
+              ? 'bg-rose-500/35 text-rose-100 border-rose-400/70 shadow-[0_0_18px_rgba(244,63,94,0.45)]'
+              : 'text-emerald-100 hover:bg-emerald-500/20 hover:border-emerald-400/50'
+          }`}
+        >
+          <Video className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">
+            {isRecordingReel ? '⏹ Stop 9:16 Reel' : '🎬 Record 9:16 Reel'}
+          </span>
+          <span className="sm:hidden">{isRecordingReel ? 'Stop' : '9:16'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setPhoneModalOpen(true)}
+          className="hud-glass rounded-full px-2.5 sm:px-3.5 py-2 text-xs font-medium tracking-wide text-emerald-100 hover:bg-emerald-500/20 hover:border-emerald-400/50 transition-all cursor-pointer hidden sm:flex items-center gap-1.5"
+        >
+          <Smartphone className="w-3.5 h-3.5" />
+          <span>📱 Record From Phone</span>
+        </button>
+
+        {hasWebcam && (
+          <button
+            type="button"
+            onClick={() => setFacingMode((m) => (m === 'user' ? 'environment' : 'user'))}
+            title="Flip Camera (Front / Back)"
+            className="hud-glass rounded-full p-2 sm:px-3 sm:py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition-all cursor-pointer flex items-center gap-1"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Flip Camera</span>
+          </button>
+        )}
+
+        {act === 1 && (
+          <button
+            type="button"
+            onClick={handleQuickDemoFill}
+            className="hud-glass rounded-full px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-medium tracking-wide text-amber-200 hover:bg-amber-500/20 hover:border-amber-400/50 transition-all cursor-pointer"
+          >
+            <span className="hidden sm:inline">⚡ Quick Demo Fill (5 Clones)</span>
+            <span className="sm:hidden">⚡ Demo</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={toggleMute}
+          aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+          title={muted ? 'Unmute Audio' : 'Mute Audio'}
+          className="hud-glass rounded-full p-2 sm:p-2.5 text-emerald-200 hover:text-emerald-50 hover:border-emerald-400/60 transition-all cursor-pointer"
+        >
+          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
+        </button>
+      </div>
+
+      {/* Record From Phone QR Modal */}
+      {phoneModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="hud-glass rounded-2xl max-w-sm w-full p-5 flex flex-col gap-4 text-emerald-50 relative">
+            <button
+              type="button"
+              onClick={() => setPhoneModalOpen(false)}
+              aria-label="Close modal"
+              className="absolute top-3.5 right-3.5 rounded-full p-1.5 text-emerald-300/80 hover:text-white hover:bg-emerald-500/20 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div>
+              <h2 className="text-sm font-semibold tracking-wider text-emerald-200">
+                📱 RECORD FROM PHONE
+              </h2>
+              <p className="text-xs text-emerald-300/75 mt-1">
+                Scan with your phone camera on the same Wi-Fi (or paste your LAN/ngrok/Vercel URL below) for full-bleed 9:16 portrait capture.
+              </p>
             </div>
 
-            <div className="flex items-center gap-3 text-[10px] font-mono-tech tracking-wider uppercase">
-              <span className="flex items-center gap-1.5 text-slate-300">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    faceLock
-                      ? 'bg-emerald-400 shadow-[0_0_8px_#10B981]'
-                      : cameraSource === 'cursor'
-                      ? 'bg-amber-400'
-                      : 'bg-slate-500'
-                  }`}
-                />
-                FACE:{' '}
-                <strong className={faceLock ? 'text-emerald-300' : 'text-amber-300'}>
-                  {cameraSource === 'ar' ? (faceLock ? 'LOCKED' : 'SCANNING') : 'CURSOR'}
-                </strong>
-              </span>
-
-              <span className="flex items-center gap-1.5 text-slate-300">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    handActive ? 'bg-emerald-400 shadow-[0_0_8px_#10B981]' : 'bg-slate-600'
-                  }`}
-                />
-                HANDS:{' '}
-                <strong className={handActive ? 'text-emerald-300' : 'text-slate-400'}>
-                  {handStateLabel}
-                </strong>
-              </span>
+            <div className="mx-auto bg-white p-3 rounded-xl shadow-lg">
+              <svg
+                width="176"
+                height="176"
+                viewBox={`0 0 ${qrMatrix.length} ${qrMatrix.length}`}
+                shapeRendering="crispEdges"
+              >
+                <rect width={qrMatrix.length} height={qrMatrix.length} fill="#ffffff" />
+                {qrMatrix.map((row, r) =>
+                  row.map((on, c) =>
+                    on ? <rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="#04120c" /> : null
+                  )
+                )}
+              </svg>
             </div>
 
-            {/* Sovereign Power Meter */}
-            <div className="pt-0.5">
-              <div className="flex justify-between text-[9px] font-mono-tech tracking-wider text-slate-400 mb-0.5">
-                <span>SOVEREIGN POWER</span>
-                <span className="text-emerald-300">{powerPct}%</span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-black/75 overflow-hidden border border-white/5">
-                <div
-                  className="h-full bg-gradient-to-r from-emerald-500 via-emerald-400 to-amber-400 transition-all duration-100"
-                  style={{ width: `${powerPct}%` }}
-                />
-              </div>
+            <div className="flex flex-col gap-2">
+              <input
+                type="text"
+                value={mobileUrl}
+                onChange={(e) => setMobileUrl(e.target.value)}
+                placeholder="http://192.168.x.x:5173"
+                className="w-full rounded-lg bg-black/50 border border-emerald-500/35 px-3 py-2 text-xs font-mono text-emerald-100 focus:outline-none focus:border-emerald-400"
+              />
+              <button
+                type="button"
+                onClick={handleCopyMobileLink}
+                className="w-full rounded-lg bg-emerald-500/25 border border-emerald-400/50 hover:bg-emerald-500/35 py-2 text-xs font-semibold tracking-wide text-emerald-100 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedLink ? 'Copied Mobile Link!' : 'Copy Mobile Link'}</span>
+              </button>
             </div>
           </div>
-
-          {/* Top-Right: Minimal Action Controls (Camera, Sound, VFX, Snapshot, Fullscreen, Dev) */}
-          <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={handleToggleCameraSource}
-              className={`hud-glass rounded-xl px-3 py-1.5 text-[10.5px] font-mono-tech tracking-wider transition-all cursor-pointer ${
-                cameraSource === 'ar'
-                  ? 'text-emerald-200 border-emerald-400/45'
-                  : 'text-amber-200 border-amber-400/45'
-              }`}
-              title="Switch between Live AR Camera and Cursor VFX Fallback"
-            >
-              {cameraSource === 'ar' ? '📷 CAMERA' : '🖱️ CURSOR'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              aria-label={muted ? 'Unmute sound' : 'Mute sound'}
-              className="hud-glass rounded-xl px-2.5 py-1.5 text-[10.5px] font-mono-tech tracking-wider text-slate-200 hover:text-emerald-300 transition-colors cursor-pointer"
-            >
-              {muted ? '🔇 MUTED' : '🔊 SOUND'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleVfx}
-              className={`hud-glass rounded-xl px-2.5 py-1.5 text-[10.5px] font-mono-tech tracking-wider transition-colors cursor-pointer ${
-                vfxEnabled ? 'text-emerald-300 border-emerald-400/45' : 'text-slate-400'
-              }`}
-            >
-              {vfxEnabled ? '⚡ VFX ON' : 'VFX OFF'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCaptureSnapshot}
-              className="hud-glass hover:hud-pill-active rounded-xl px-3 py-1.5 text-[10.5px] font-mono-tech tracking-wider text-slate-100 transition-all active:scale-95 cursor-pointer"
-            >
-              {snapshotSaved ? '✓ SAVED' : '📸 SNAPSHOT'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleFullscreen}
-              aria-label="Toggle fullscreen"
-              className="hud-glass rounded-xl px-2.5 py-1.5 text-[10.5px] font-mono-tech tracking-wider text-slate-200 hover:text-amber-300 transition-colors cursor-pointer"
-            >
-              {isFullscreen ? '⛶ EXIT' : '⛶ FULL'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDebugOpen((prev) => !prev)}
-              aria-label="Toggle developer debug panel"
-              title="Developer Debug Panel [D]"
-              className={`hud-glass rounded-xl px-2 py-1.5 text-[10px] font-mono-tech transition-colors cursor-pointer ${
-                debugOpen ? 'text-amber-300 border-amber-400/50' : 'text-slate-500 hover:text-slate-300'
-              }`}
-            >
-              ⚙
-            </button>
-          </div>
         </div>
+      )}
 
-        {/* Bottom Subtle Hint (Only shown in Cursor Fallback or when Dev Panel is open) */}
-        <div className="flex flex-col items-center gap-2">
-          {debugOpen && (
-            <div
-              data-ui-control="true"
-              className="pointer-events-auto hud-glass rounded-xl p-3 max-w-md w-full text-[10px] font-mono-tech text-slate-300 space-y-2 border border-amber-400/25"
+      {/* Bottom Act-Specific Controls (safe-area & mobile-friendly) */}
+      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 hud-glass rounded-2xl sm:rounded-full p-1.5 w-[max-content] max-w-[94vw]">
+        {act === 1 && (
+          <>
+            <button
+              type="button"
+              onClick={startCaptureClone}
+              disabled={captureProgress !== null || cloneCount >= MAX_CLONES}
+              className={`rounded-full px-4 py-2 text-xs font-semibold tracking-wide transition-all cursor-pointer ${
+                captureProgress !== null
+                  ? 'bg-amber-500/30 text-amber-100 border border-amber-400/60'
+                  : 'bg-emerald-500/25 text-emerald-100 border border-emerald-400/50 hover:bg-emerald-500/35 shadow-[0_0_14px_rgba(16,185,129,0.3)]'
+              }`}
             >
-              <div className="flex justify-between items-center text-amber-300 font-semibold">
-                <span>DEVELOPER DEBUG PANEL [D]</span>
-                <span className="text-emerald-300">
-                  {debugInfo.fps} FPS • {debugInfo.qualityPct}% BUDGET
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[9.5px] text-slate-400">
-                <span className="truncate col-span-2">GPU: {debugInfo.gpuName}</span>
-                <span>STATUS: {debugInfo.statusNote}</span>
-                <span>GESTURE: {debugInfo.gesture} ({debugInfo.handCount})</span>
-                <span>BROW FURROW: {debugInfo.browPct}%</span>
-                <span>MOUTH SURGE: {debugInfo.mouthPct}%</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    manualOverdriveRef.current = !manualOverdriveRef.current;
-                  }}
-                  className="px-2 py-1 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 cursor-pointer"
-                >
-                  Overdrive [O]
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    manualBrowRef.current = manualBrowRef.current > 0 ? 0 : 0.9;
-                  }}
-                  className="px-2 py-1 rounded bg-emerald-500/15 border border-emerald-400/30 text-slate-200 cursor-pointer"
-                >
-                  Brow Eye
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    manualMouthRef.current = manualMouthRef.current > 0 ? 0 : 0.9;
-                  }}
-                  className="px-2 py-1 rounded bg-emerald-500/15 border border-emerald-400/30 text-slate-200 cursor-pointer"
-                >
-                  Mouth Surge
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDevClash}
-                  className="px-2 py-1 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 cursor-pointer"
-                >
-                  Clash Flash
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDevToggleRecord}
-                  className="px-2 py-1 rounded bg-white/10 border border-white/20 text-slate-200 cursor-pointer"
-                >
-                  {recording ? 'Stop Rec' : 'Dev Rec'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-2 py-1 rounded bg-white/10 border border-white/20 text-slate-200 cursor-pointer"
-                >
-                  {trackLabel ? `🎵 ${trackLabel}` : 'Audio Track'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  className="px-2 py-1 rounded bg-white/10 border border-white/20 text-slate-200 cursor-pointer"
-                >
-                  {micActive ? 'Mic Live' : 'Mic React'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !devWireframe;
-                    setDevWireframe(next);
-                    uvMaskRef.current?.setDebugWireframe(next);
-                  }}
-                  className="px-2 py-1 rounded bg-white/10 border border-white/20 text-slate-200 cursor-pointer"
-                >
-                  {devWireframe ? 'Mesh Solid' : 'Mesh Wire'}
-                </button>
-              </div>
-            </div>
-          )}
+              {captureProgress !== null
+                ? `⏺ Recording (${(captureProgress * 3).toFixed(1)}s)`
+                : `⏺ Capture Timeline Clone (${cloneCount}/${MAX_CLONES})`}
+            </button>
+            {cloneCount > 0 && (
+              <button
+                type="button"
+                onClick={startAct2Convergence}
+                className="rounded-full px-4 py-2 text-xs font-semibold text-amber-200 bg-amber-500/20 border border-amber-400/40 hover:bg-amber-500/30 transition-all cursor-pointer"
+              >
+                ✨ Summon Chronicles
+              </button>
+            )}
+          </>
+        )}
 
-          {cameraSource === 'cursor' && (
-            <div className="hud-glass rounded-full px-3.5 py-1 text-[9.5px] font-mono-tech tracking-wider text-slate-300/90 text-center">
-              L-CLICK: LIGHTNING (+SHIFT: DUAL PLASMA) • [C]/M-CLICK: CLAW • R-CLICK/[S]: MANDALA • DBL-CLICK/[SPACE]: CLASH FLASH
-            </div>
-          )}
-        </div>
+        {(act === 3 || act === 4) && pageIndex < 7 && (
+          <button
+            type="button"
+            onClick={advanceBookPage}
+            className="rounded-full px-5 py-2 text-xs font-semibold tracking-wide bg-emerald-500/25 text-emerald-100 border border-emerald-400/50 hover:bg-emerald-500/35 shadow-[0_0_14px_rgba(16,185,129,0.3)] transition-all cursor-pointer"
+          >
+            {pageIndex === 0
+              ? '📖 Open Front Cover (Swipe / Space)'
+              : pageIndex === 6
+                ? '📕 Seal Chronicles (Swipe / Space)'
+                : '📖 Turn Page (Swipe / Space)'}
+          </button>
+        )}
+
+        {pageIndex === 7 && (
+          <>
+            <button
+              type="button"
+              onClick={handleReplayBook}
+              className="rounded-full px-4 py-2 text-xs font-semibold bg-emerald-500/25 text-emerald-100 border border-emerald-400/50 hover:bg-emerald-500/35 transition-all cursor-pointer"
+            >
+              🔄 Replay Book
+            </button>
+            <button
+              type="button"
+              onClick={handleNewCapture}
+              className="rounded-full px-4 py-2 text-xs font-semibold text-amber-200 bg-amber-500/20 border border-amber-400/40 hover:bg-amber-500/30 transition-all cursor-pointer"
+            >
+              🎬 New 5-Clone Capture
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
 }
+
+export default App;
