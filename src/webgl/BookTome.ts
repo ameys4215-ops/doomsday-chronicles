@@ -8,8 +8,8 @@ import {
   PROJECTOR_BEAM_VERT,
 } from './shaders';
 
-export const CLONE_W = 384;
-export const CLONE_H = 216;
+export const CLONE_W = 320;
+export const CLONE_H = 320;
 export const MAX_CLONES = 5;
 
 const PAGE_W = 2.35;
@@ -253,9 +253,9 @@ export class BookTome {
     this.curlMesh.visible = false;
     this.group.add(this.curlMesh);
 
-    // 5 Upright 3D Volumetric Hologram Planes (bigger size centered at x = 0 with top headroom)
-    const holoW = 4.75;
-    const holoH = 3.95;
+    // 5 Upright 3D Volumetric Hologram Planes (1:1 aspect so phone portrait never over-crops)
+    const holoW = 3.55;
+    const holoH = 3.55;
     const holoGeo = new THREE.PlaneGeometry(holoW, holoH);
     for (let i = 0; i < MAX_CLONES; i++) {
       const buf = new Uint8Array(CLONE_W * CLONE_H * 4);
@@ -288,6 +288,7 @@ export class BookTome {
       // Stand upright at 90 degrees off the XY page (+Y becomes +Z)
       mesh.rotation.x = Math.PI * 0.5;
       mesh.position.set(0, 0, holoH * 0.5 + 0.02);
+      mesh.renderOrder = 20;
       mesh.visible = false;
       this.group.add(mesh);
 
@@ -932,13 +933,16 @@ export class BookTome {
       this.motePoints.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Compact staggered 2-row pyramid V-formation (3 in back row, 2 slightly forward)
+    // Cross-fade hologram during 0.65s page turn so turning page never slices through faces
+    const turnFade = this.turnActive ? Math.abs(this.turnProgress - 0.5) * 2.0 : 1.0;
+
+    // Compact staggered 2-row pyramid V-formation (all 5 cleanly separated inside 9:16 crop)
     const vFormation: Array<[number, number, number]> = [
-      [-1.08, 0.72, 1.38], // Back Left
-      [0.0, 0.82, 1.38],   // Back Center
-      [1.08, 0.72, 1.38],  // Back Right
-      [-0.6, -0.35, 1.48], // Front Left
-      [0.6, -0.35, 1.48],  // Front Right
+      [-1.18, 0.72, 0.85], // Back Left
+      [0.0, 0.84, 0.85],   // Back Center
+      [1.18, 0.72, 0.85],  // Back Right
+      [-0.62, -0.35, 0.94], // Front Left
+      [0.62, -0.35, 0.94],  // Front Right
     ];
 
     for (let i = 0; i < MAX_CLONES; i++) {
@@ -954,15 +958,15 @@ export class BookTome {
         const showThis = i === pageIndex - 1;
         mesh.visible = showThis;
         if (showThis) {
-          mesh.position.set(0, 0, 1.98);
+          mesh.position.set(0, 0, 1.78);
           mesh.scale.setScalar(1.0);
         }
       } else {
-        // Page 6: 2-row pyramid tightly centered around x = 0 inside 9:16 frame
+        // Page 6: 2-row pyramid tightly centered around x = 0 without overlapping
         mesh.visible = true;
         const [vx, vy, vz] = vFormation[i];
         mesh.position.set(vx, vy, vz);
-        mesh.scale.setScalar(0.74);
+        mesh.scale.setScalar(0.44);
       }
 
       if (mesh.visible) {
@@ -977,6 +981,7 @@ export class BookTome {
         tex.image.data = clone.frames[frameIdx];
         tex.needsUpdate = true;
         this.hologramMats[i].uniforms.uTime.value = elapsed;
+        this.hologramMats[i].uniforms.uOpacity.value = 0.9 * turnFade;
       }
     }
   }

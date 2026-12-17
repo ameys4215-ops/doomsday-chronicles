@@ -78,7 +78,8 @@ export const ACT1_GHOST_FRAG = /* glsl */ `
     float u = texture2D(uCloneTex, uv + vec2(0.0, uCloneTexel.y * 1.3)).a;
     float d = texture2D(uCloneTex, uv - vec2(0.0, uCloneTexel.y * 1.3)).a;
     float avg = (c * 2.0 + l + r + u + d) / 6.0;
-    return smoothstep(0.35, 0.65, avg);
+    float filled = max(c, avg);
+    return smoothstep(0.22, 0.58, filled);
   }
 
   void main() {
@@ -125,7 +126,8 @@ export const HOLOGRAM_FRAG = /* glsl */ `
     float u = texture2D(uCloneTex, uv + vec2(0.0, uCloneTexel.y * 1.4)).a;
     float d = texture2D(uCloneTex, uv - vec2(0.0, uCloneTexel.y * 1.4)).a;
     float avg = (c * 2.0 + l + r + u + d) / 6.0;
-    return smoothstep(0.35, 0.65, avg);
+    float filled = max(c, avg);
+    return smoothstep(0.22, 0.58, filled);
   }
 
   float sampleSoftInner(vec2 uv) {
