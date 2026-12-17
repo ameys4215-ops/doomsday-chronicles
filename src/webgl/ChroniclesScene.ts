@@ -367,7 +367,9 @@ export class ChroniclesScene {
       let fgCount = 0;
       for (let y = 0; y < CLONE_H; y++) {
         const flippedY = CLONE_H - 1 - y;
-        const my = maskH > 0 ? Math.min(maskH - 1, Math.floor((y / CLONE_H) * maskH)) : 0;
+        // Map y through the exact same (sy, sh) crop used by drawImage so mask & RGB align 1:1
+        const srcNormY = (sy + (y / CLONE_H) * sh) / vh;
+        const my = maskH > 0 ? Math.min(maskH - 1, Math.max(0, Math.floor(srcNormY * maskH))) : 0;
 
         for (let x = 0; x < CLONE_W; x++) {
           const srcIdx = (y * CLONE_W + x) * 4;
@@ -378,7 +380,8 @@ export class ChroniclesScene {
           out[dstIdx + 2] = img[srcIdx + 2];
 
           if (maskData && maskW > 0 && maskH > 0) {
-            const mirroredNormX = 1 - x / CLONE_W;
+            // Map mirrored x through the exact same (sx, sw) crop used by drawImage
+            const mirroredNormX = (sx + (1 - x / CLONE_W) * sw) / vw;
             const mx = Math.min(maskW - 1, Math.max(0, Math.floor(mirroredNormX * maskW)));
             const conf = maskData[my * maskW + mx];
             if (conf > 0.35) fgCount++;

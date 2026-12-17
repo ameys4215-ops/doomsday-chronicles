@@ -281,6 +281,7 @@ export class BookTome {
         },
         transparent: true,
         depthWrite: false,
+        depthTest: false,
         side: THREE.DoubleSide,
       });
 
@@ -958,7 +959,7 @@ export class BookTome {
         const showThis = i === pageIndex - 1;
         mesh.visible = showThis;
         if (showThis) {
-          mesh.position.set(0, 0, 1.78);
+          mesh.position.set(0, -0.15, 1.78);
           mesh.scale.setScalar(1.0);
         }
       } else {
